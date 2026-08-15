@@ -5,6 +5,18 @@
 > 转录(Whisper)在本地 GPU 完成;AI 整理可选接入任意 OpenAI 兼容接口,密钥只保存在你自己的电脑上。
 > 笔记内建「机器可读层」,可直接作为知识库(kb-rag)的入库源。
 
+[![GitHub stars](https://img.shields.io/github/stars/YuMu247/shiyu-ai-knowledge-base?style=flat-square)](https://github.com/YuMu247/shiyu-ai-knowledge-base/stargazers)
+[![License](https://img.shields.io/github/license/YuMu247/shiyu-ai-knowledge-base?style=flat-square)](LICENSE)
+[![Top language](https://img.shields.io/github/languages/top/YuMu247/shiyu-ai-knowledge-base?style=flat-square)](https://github.com/YuMu247/shiyu-ai-knowledge-base)
+[![Bilibili](https://img.shields.io/badge/平台-B站-00A1D6?style=flat-square)](https://www.bilibili.com)
+[![Whisper](https://img.shields.io/badge/转录-faster--whisper%20large--v3-8A2BE2?style=flat-square)](https://github.com/SYSTRAN/faster-whisper)
+[![Feishu](https://img.shields.io/badge/发布-飞书云文档-3370FF?style=flat-square)](https://www.feishu.cn)
+
+> **English**: Shiyu is a local-first AI note-taking tool for Bilibili videos — paste a link and get
+> AI summaries, essence highlights, Q&A, a mind map, keyframe timeline and polished full text, with
+> Whisper transcription on your own GPU and export to Markdown / SRT / PDF or Feishu. See
+> [Workflow](#工作流) and [Architecture](#架构) for the pipeline design.
+
 ![主界面](docs/screenshots/main.png)
 
 ## 特性
@@ -105,7 +117,10 @@ cd desktop-app-native && cargo build --release
 
 ## 知识库接入(kb-rag)
 
-`kb-rag/` 提供一组独立工具,把网络文章与拾语笔记沉淀为可检索知识:
+> `kb-rag` 已作为独立项目开源:**https://github.com/YuMu247/kb-rag**
+> (网页爬取 + 视频笔记同步 + 书籍转技能 + ChromaDB/Ollama RAG,四层知识存储)。
+
+本仓库 `kb-rag/` 目录提供一组独立工具,把网络文章与拾语笔记沉淀为可检索知识:
 
 - `crawl.py urls.txt` —— 批量抓取网页为干净 Markdown
 - `ingest.py` —— 入库 Chroma 向量库;对拾语笔记自动剥离 front-matter 与机器可读层,
