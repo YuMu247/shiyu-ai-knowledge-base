@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Rust
+desktop-app-native/target/
+desktop-app-native/p0-ime-test/
+*.pdb
+
+# PyInstaller 产物
+packaging/build/
+packaging/dist/
+*.log
+
+# 运行时数据(转录工作区/模型/用户笔记——绝不入库)
+workspace/
+models/
+history/
+
+# 知识库本地数据
+kb-rag/chroma/
+kb-rag/out/
+kb-rag/manifest.json
+kb-rag/__pycache__/
+
+# 本地配置(含 API Key 等私密信息——绝不入库)
+config.json
+*.local.*
+.env
+.env.*
+
+# 编辑器/系统
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

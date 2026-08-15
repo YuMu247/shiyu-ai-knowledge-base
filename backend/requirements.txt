@@ -1,0 +1,13 @@
+# 拾语后端依赖(Python 3.10+)
+fastapi
+uvicorn
+pydantic
+httpx
+yt-dlp
+faster-whisper
+librosa
+numpy
+scikit-learn
+imageio-ffmpeg
+fpdf
+pyyaml
