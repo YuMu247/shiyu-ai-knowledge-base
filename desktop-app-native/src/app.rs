@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use crate::backend::Backend;
-use crate::http::{Http, JobStatus, MindNode, ResolveResult, Structured};
+use crate::http::{BatchCreated, BatchStatus, Http, JobStatus, MindNode, ResolveResult, Structured};
 use crate::state::{self, migrate_legacy, Config, HistoryDetail, HistoryEntry, HistoryStore};
 use crate::styles;
 use crate::theme;
@@ -52,6 +52,12 @@ enum ParseStage {
     Resolved(ResolveResult),
     Submitting,
     Running { job_id: String, progress: f32, msg: String, partial: Option<String> },
+    /// 分P批量排队总结:每个分P一个子任务,顺序执行。
+    Batch {
+        batch_id: String,
+        title: String,
+        jobs: Vec<BatchJobItem>,
+    },
     Done {
         title: String,
         markdown: String,
@@ -60,6 +66,19 @@ enum ParseStage {
         frames: Vec<String>,
     },
     Error(String),
+}
+
+/// 批量任务里的单个分P状态(随轮询更新;saved 标记是否已写入文库)。
+#[derive(Clone)]
+struct BatchJobItem {
+    job_id: String,
+    index: u32,
+    part: String,
+    status: String,
+    progress: f32,
+    msg: String,
+    title: String,
+    saved: bool,
 }
 
 #[derive(PartialEq)]
@@ -75,6 +94,10 @@ enum UiEvent {
     Resolved(Result<ResolveResult, String>),
     JobCreated(Result<String, String>),
     JobPoll(JobStatus),
+    BatchCreated(Result<BatchCreated, String>),
+    BatchPoll(BatchStatus),
+    /// 批量任务中某分P完成:取其详情入库(job_id, 详情)。
+    BatchDetail(String, JobStatus),
     UploadPicked(Option<PathBuf>),
     HistorySaved(HistoryEntry),
     BgImagePicked(Option<PathBuf>),
@@ -110,6 +133,10 @@ pub struct VideoLensApp {
     last_url: String,
     last_job_id: String,
     last_platform: String,
+    /// 分P勾选状态(与解析结果的 pages 一一对应,默认全选)。
+    page_checked: Vec<bool>,
+    /// 批量任务标题(提交时快照)。
+    batch_title: String,
     toast: Option<(String, Instant)>,
     nav_open: bool,
     // 外观运行时状态
@@ -147,23 +174,19 @@ pub struct VideoLensApp {
     shot_saved: usize,
 }
 
-/// 构造创建任务的请求体：只携带非空的 AI 配置字段（改设置即生效）。
-fn job_payload(url: String, cfg: Config) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("url".into(), url.into());
-    obj.insert("language".into(), "zh".into());
-    obj.insert("do_ai_clean".into(), true.into());
+/// 把 AI 配置字段写入请求体(只带非空字段,改设置即生效;单任务/批量共用)。
+fn insert_api_config(obj: &mut serde_json::Map<String, serde_json::Value>, cfg: &Config) {
     if !cfg.api_key.is_empty() {
-        obj.insert("api_key".into(), cfg.api_key.into());
+        obj.insert("api_key".into(), cfg.api_key.clone().into());
     }
     if !cfg.base_url.is_empty() {
-        obj.insert("base_url".into(), cfg.base_url.into());
+        obj.insert("base_url".into(), cfg.base_url.clone().into());
     }
     if !cfg.api_model.is_empty() {
-        obj.insert("api_model".into(), cfg.api_model.into());
+        obj.insert("api_model".into(), cfg.api_model.clone().into());
     }
     if !cfg.style_prompt.is_empty() {
-        obj.insert("style_prompt".into(), cfg.style_prompt.into());
+        obj.insert("style_prompt".into(), cfg.style_prompt.clone().into());
     }
     if let Some(t) = cfg.temperature {
         obj.insert("temperature".into(), t.into());
@@ -179,6 +202,15 @@ fn job_payload(url: String, cfg: Config) -> serde_json::Value {
             obj.insert("vision_provider".into(), p.clone().into());
         }
     }
+}
+
+/// 构造创建任务的请求体：只携带非空的 AI 配置字段（改设置即生效）。
+fn job_payload(url: String, cfg: Config) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("url".into(), url.into());
+    obj.insert("language".into(), "zh".into());
+    obj.insert("do_ai_clean".into(), true.into());
+    insert_api_config(&mut obj, &cfg);
     serde_json::Value::Object(obj)
 }
 
@@ -243,6 +275,8 @@ impl VideoLensApp {
             last_url: String::new(),
             last_job_id: String::new(),
             last_platform: String::new(),
+            page_checked: Vec::new(),
+            batch_title: String::new(),
             toast: initial_toast,
             nav_open: true,
             palette: None,
@@ -274,7 +308,11 @@ impl VideoLensApp {
             match ev {
                 UiEvent::BackendReady => self.backend_status = BackendStatus::Ready,
                 UiEvent::BackendFailed(e) => self.backend_status = BackendStatus::Failed(e),
-                UiEvent::Resolved(Ok(r)) => self.stage = ParseStage::Resolved(r),
+                UiEvent::Resolved(Ok(r)) => {
+                    // 分P勾选默认全选
+                    self.page_checked = vec![true; r.pages.len()];
+                    self.stage = ParseStage::Resolved(r);
+                }
                 UiEvent::Resolved(Err(e)) => self.stage = ParseStage::Error(e),
                 UiEvent::JobCreated(Ok(id)) => {
                     self.stage = ParseStage::Running {
@@ -286,6 +324,110 @@ impl VideoLensApp {
                     self.start_job_poll(id);
                 }
                 UiEvent::JobCreated(Err(e)) => self.stage = ParseStage::Error(e),
+                UiEvent::BatchCreated(Ok(b)) => {
+                    let jobs = b
+                        .jobs
+                        .iter()
+                        .map(|j| BatchJobItem {
+                            job_id: j.job_id.clone(),
+                            index: j.index,
+                            part: j.part.clone(),
+                            status: "pending".into(),
+                            progress: 0.0,
+                            msg: "排队中".into(),
+                            title: String::new(),
+                            saved: false,
+                        })
+                        .collect();
+                    let batch_id = b.batch_id.clone();
+                    self.stage = ParseStage::Batch {
+                        batch_id: batch_id.clone(),
+                        title: self.batch_title.clone(),
+                        jobs,
+                    };
+                    self.start_batch_poll(batch_id);
+                }
+                UiEvent::BatchCreated(Err(e)) => self.stage = ParseStage::Error(e),
+                UiEvent::BatchPoll(b) => {
+                    // 已完成且未入库的分P:拉详情写文库
+                    let saved_ids: HashMap<String, bool> = match &self.stage {
+                        ParseStage::Batch { jobs, .. } => jobs
+                            .iter()
+                            .map(|j| (j.job_id.clone(), j.saved))
+                            .collect(),
+                        _ => HashMap::new(),
+                    };
+                    for s in b.jobs.iter() {
+                        if (s.status == "done" || s.status == "error")
+                            && !saved_ids.get(&s.job_id).copied().unwrap_or(false)
+                            && s.status == "done"
+                        {
+                            let job_id = s.job_id.clone();
+                            let tx = self.tx.clone();
+                            let http = self.http.clone();
+                            thread::spawn(move || {
+                                if let Ok(raw) = http.get_json(&format!("/api/jobs/{job_id}")) {
+                                    if let Ok(d) = serde_json::from_str::<JobStatus>(&raw) {
+                                        let _ = tx.send(UiEvent::BatchDetail(job_id, d));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let jobs = b
+                        .jobs
+                        .iter()
+                        .map(|s| {
+                            let saved = saved_ids.get(&s.job_id).copied().unwrap_or(false);
+                            BatchJobItem {
+                                job_id: s.job_id.clone(),
+                                index: s.index,
+                                part: s.part.clone(),
+                                status: s.status.clone(),
+                                progress: s.progress,
+                                msg: s.msg.clone(),
+                                title: s.title.clone(),
+                                saved,
+                            }
+                        })
+                        .collect();
+                    let (batch_id, title) = match &self.stage {
+                        ParseStage::Batch { batch_id, title, .. } => {
+                            (batch_id.clone(), title.clone())
+                        }
+                        _ => (b.batch_id.clone(), self.batch_title.clone()),
+                    };
+                    self.stage = ParseStage::Batch { batch_id, title, jobs };
+                }
+                UiEvent::BatchDetail(job_id, s) => {
+                    if s.status == "done" {
+                        let title = s.title.clone();
+                        let md = s.markdown.clone().unwrap_or_default();
+                        let srt = s.srt.clone().unwrap_or_default();
+                        let structured = s.structured.clone().unwrap_or_default();
+                        let frames = s.frames.clone();
+                        let source = self.pending_source.clone();
+                        let platform = self.pending_platform.clone();
+                        self.save_history(
+                            job_id.clone(),
+                            title.clone(),
+                            md,
+                            srt,
+                            structured,
+                            frames,
+                            source,
+                            platform,
+                        );
+                    }
+                    if let ParseStage::Batch { jobs, .. } = &mut self.stage {
+                        if let Some(j) = jobs.iter_mut().find(|j| j.job_id == job_id) {
+                            j.saved = true;
+                            if !s.title.is_empty() {
+                                j.title = s.title.clone();
+                            }
+                        }
+                    }
+                }
                 UiEvent::JobPoll(s) => match s.status.as_str() {
                     "done" => {
                         let job_id = s.id.clone();
@@ -467,6 +609,80 @@ impl VideoLensApp {
                     .ok_or_else(|| "响应缺少 job_id".to_string())
             });
             let _ = tx.send(UiEvent::JobCreated(r));
+        });
+    }
+
+    /// 一键分P总结:把勾选的分P批量提交排队(默认全选,可在卡片里取消勾选)。
+    fn start_batch(&mut self) {
+        let url = self.url_input.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let (title, bvid, pages): (String, String, Vec<serde_json::Value>) = match &self.stage {
+            ParseStage::Resolved(r) => {
+                let pages = r
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.page_checked.get(*i).copied().unwrap_or(true))
+                    .map(|(_, p)| {
+                        serde_json::json!({"index": p.index, "cid": p.cid, "part": p.part})
+                    })
+                    .collect();
+                (r.title.clone(), r.bvid.clone(), pages)
+            }
+            _ => return,
+        };
+        if pages.is_empty() {
+            return;
+        }
+        self.batch_title = title.clone();
+        self.pending_source = url.clone();
+        self.pending_platform = "bilibili".to_string();
+        self.stage = ParseStage::Submitting;
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let cfg = self.fresh_config();
+        thread::spawn(move || {
+            let mut obj = serde_json::Map::new();
+            obj.insert("url".into(), url.into());
+            obj.insert("title".into(), title.into());
+            if !bvid.is_empty() {
+                obj.insert("bvid".into(), bvid.into());
+            }
+            obj.insert("pages".into(), serde_json::Value::Array(pages));
+            obj.insert("language".into(), "zh".into());
+            obj.insert("do_ai_clean".into(), true.into());
+            insert_api_config(&mut obj, &cfg);
+            let payload = serde_json::Value::Object(obj);
+            let r = http
+                .post_json("/api/jobs/batch", &payload)
+                .and_then(|b| serde_json::from_str::<BatchCreated>(&b).map_err(|e| e.to_string()));
+            let _ = tx.send(UiEvent::BatchCreated(r));
+        });
+    }
+
+    /// 轮询批量任务进度,全部结束(完成/失败)后停止。
+    fn start_batch_poll(&self, batch_id: String) {
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(2500));
+            match http.get_json(&format!("/api/batches/{batch_id}")) {
+                Ok(b) => {
+                    if let Ok(st) = serde_json::from_str::<BatchStatus>(&b) {
+                        let finished = st
+                            .jobs
+                            .iter()
+                            .all(|j| j.status == "done" || j.status == "error");
+                        let _ = tx.send(UiEvent::BatchPoll(st));
+                        if finished {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
         });
     }
 
@@ -805,6 +1021,9 @@ impl VideoLensApp {
                             }
                         }
                     }
+                    ParseStage::Batch { title, jobs, .. } => {
+                        self.render_batch(ui, &title, &jobs);
+                    }
                     ParseStage::Done { title, markdown, structured, frames, srt } => {
                         self.render_result(ui, &title, &markdown, &structured, &frames, &frames);
                         ui.add_space(10.0);
@@ -859,7 +1078,44 @@ impl VideoLensApp {
                     ui.label(egui::RichText::new(&r.desc).color(theme::muted()));
                 });
             }
-            if !r.pages.is_empty() {
+            if r.pages.len() > 1 {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("分P（{} 集，默认全选）", r.pages.len())).strong(),
+                    );
+                    ui.add_space(8.0);
+                    if ui.small_button("全选").clicked() {
+                        for c in self.page_checked.iter_mut() {
+                            *c = true;
+                        }
+                    }
+                    if ui.small_button("全不选").clicked() {
+                        for c in self.page_checked.iter_mut() {
+                            *c = false;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if self.page_checked.len() != r.pages.len() {
+                    self.page_checked = vec![true; r.pages.len()];
+                }
+                for (i, p) in r.pages.iter().enumerate() {
+                    let mut checked = self.page_checked.get(i).copied().unwrap_or(true);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut checked, "");
+                        ui.label(format!(
+                            "P{}. {}（{}）",
+                            p.index,
+                            p.part,
+                            fmt_duration(p.duration)
+                        ));
+                    });
+                    if i < self.page_checked.len() {
+                        self.page_checked[i] = checked;
+                    }
+                }
+            } else if !r.pages.is_empty() {
                 ui.collapsing(format!("分P（{} 集）", r.pages.len()), |ui| {
                     for p in &r.pages {
                         ui.label(format!("{}. {}（{}）", p.index, p.part, fmt_duration(p.duration)));
@@ -868,13 +1124,102 @@ impl VideoLensApp {
             }
         });
         ui.add_space(10.0);
+        let multi = r.pages.len() > 1;
+        let sel: usize = self.page_checked.iter().filter(|c| **c).count();
+        let submit_label = if multi { "只总结第 1P" } else { "提交转录" };
         let submit = if ready {
-            theme::primary_button(ui, "提交转录")
+            theme::primary_button(ui, submit_label)
         } else {
-            ui.add_enabled(false, egui::Button::new("提交转录")).clicked()
+            ui.add_enabled(false, egui::Button::new(submit_label)).clicked()
         };
         if submit {
             self.start_submit();
+        }
+        if multi {
+            ui.add_space(6.0);
+            let label = format!("一键分P总结（已选 {sel} 集）");
+            let batch_clicked = if ready && sel > 0 {
+                theme::primary_button(ui, &label)
+            } else {
+                ui.add_enabled(false, egui::Button::new(label)).clicked()
+            };
+            if batch_clicked {
+                self.start_batch();
+            }
+        }
+    }
+
+    /// 分P批量排队总结视图:整体进度 + 每集状态。
+    fn render_batch(&mut self, ui: &mut egui::Ui, title: &str, jobs: &[BatchJobItem]) {
+        let done = jobs
+            .iter()
+            .filter(|j| j.status == "done" || j.status == "error")
+            .count();
+        let total = jobs.len().max(1);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(format!("📚 分P合集《{title}》"))
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(format!("排队总结中：{done}/{total} 集完成"))
+                    .color(theme::muted()),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total as f32)
+                    .show_percentage()
+                    .fill(theme::accent()),
+            );
+        });
+        ui.add_space(10.0);
+        for j in jobs {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (chip, color) = match j.status.as_str() {
+                        "done" => ("✅ 完成", theme::success()),
+                        "error" => ("❌ 失败", theme::danger()),
+                        "running" => ("⏳ 处理中", theme::accent()),
+                        _ => ("🕓 排队中", theme::muted()),
+                    };
+                    ui.label(egui::RichText::new(chip).color(color).strong());
+                    ui.label(
+                        egui::RichText::new(format!("P{} {}", j.index, j.part)).strong(),
+                    );
+                });
+                if j.status == "running" {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(&j.msg).color(theme::muted()));
+                    ui.add(
+                        egui::ProgressBar::new(j.progress)
+                            .show_percentage()
+                            .fill(theme::accent()),
+                    );
+                } else if j.status == "error" {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&j.msg).color(theme::danger()));
+                } else if j.status == "done" {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("已存入文库 · {}", j.title))
+                            .color(theme::muted()),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if done == total {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("全部结束 ✅").color(theme::success()));
+                ui.add_space(8.0);
+                if ui.button("解析新链接").clicked() {
+                    self.stage = ParseStage::Idle;
+                }
+            });
         }
     }
 

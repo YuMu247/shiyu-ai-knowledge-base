@@ -131,6 +131,7 @@ impl Http {
 #[derive(Clone, Deserialize)]
 pub struct ResolveResult {
     #[serde(default)] pub platform: String,
+    #[serde(default)] pub bvid: String,
     #[serde(default)] pub title: String,
     #[serde(default)] pub pic: String,
     #[serde(default)] pub desc: String,
@@ -145,6 +146,38 @@ pub struct Page {
     #[serde(default)] pub cid: Option<u64>,
     #[serde(default)] pub part: String,
     #[serde(default)] pub duration: u64,
+}
+
+/// 批量任务创建响应里的单个分P任务。
+#[derive(Clone, Deserialize)]
+pub struct BatchJob {
+    #[serde(default)] pub job_id: String,
+    #[serde(default)] pub index: u32,
+    #[serde(default)] pub part: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct BatchCreated {
+    #[serde(default)] pub batch_id: String,
+    #[serde(default)] pub jobs: Vec<BatchJob>,
+}
+
+/// 批量任务进度里的单个分P状态。
+#[derive(Clone, Deserialize)]
+pub struct BatchJobStatus {
+    #[serde(default)] pub job_id: String,
+    #[serde(default)] pub index: u32,
+    #[serde(default)] pub part: String,
+    #[serde(default)] pub status: String,
+    #[serde(default)] pub progress: f32,
+    #[serde(default)] pub msg: String,
+    #[serde(default)] pub title: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct BatchStatus {
+    #[serde(default)] pub batch_id: String,
+    #[serde(default)] pub jobs: Vec<BatchJobStatus>,
 }
 
 #[derive(Clone, Deserialize)]

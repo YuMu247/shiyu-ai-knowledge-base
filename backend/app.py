@@ -1,5 +1,6 @@
 """FastAPI app: expose the full pipeline as background jobs with progress polling."""
 import os
+import queue
 import re
 import shutil
 import threading
@@ -45,6 +46,48 @@ JOBS = {}            # job_id -> dict
 JOBS_LOCK = threading.Lock()
 MODEL = None
 MODEL_LOCK = threading.Lock()
+
+# 全局串行任务队列:所有 URL 任务按提交顺序排队执行(分P批量=依次入队自然排队)。
+# 本地 whisper + GPU 不适合并行,串行也保证「一键分P总结」按 P 顺序产出。
+JOB_QUEUE = queue.Queue()
+
+
+def _queue_worker():
+    while True:
+        job_id = JOB_QUEUE.get()
+        try:
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+            if not job:
+                continue
+            run_job(job_id, job["url"], job["language"])
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        finally:
+            JOB_QUEUE.task_done()
+
+
+threading.Thread(target=_queue_worker, daemon=True, name="job-queue-worker").start()
+
+
+def _api_config(api_key, base_url, api_model, style_prompt, temperature, max_tokens, vision, vision_provider):
+    """构造任务携带的 AI 配置块(单任务与批量任务共用)。"""
+    return {
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": api_model,
+        "style_prompt": style_prompt,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "vision": vision,
+        "vision_provider": vision_provider,
+    }
+
+
+def _with_page(url: str, index: int) -> str:
+    """给链接追加 ?p=N(已有 query 则 &p=N)。"""
+    return f"{url}&p={index}" if "?" in url else f"{url}?p={index}"
 
 
 def get_model():
@@ -163,21 +206,111 @@ def create_job(payload: NewJob):
             "srt": None,
             "frames": [],
             "dir": task_dir,
-            "api_config": {
-                "api_key": payload.api_key,
-                "base_url": payload.base_url,
-                "model": payload.api_model,
-                "style_prompt": payload.style_prompt,
-                "temperature": payload.temperature,
-                "max_tokens": payload.max_tokens,
-                "vision": payload.vision,
-                "vision_provider": payload.vision_provider,
-            },
+            "api_config": _api_config(payload.api_key, payload.base_url, payload.api_model,
+                                      payload.style_prompt, payload.temperature,
+                                      payload.max_tokens, payload.vision, payload.vision_provider),
             "language": payload.language,
+            # 分P系列信息(批量任务预填;单任务由 run_job 按 ?p=N 推导)
+            "batch_id": None,
+            "series_title": None,
+            "bvid": None,
+            "page_index": None,
+            "part": None,
+            "page_count": None,
         }
-    t = threading.Thread(target=run_job, args=(job_id, payload.url, payload.language), daemon=True)
-    t.start()
+    JOB_QUEUE.put(job_id)
     return {"job_id": job_id}
+
+
+class BatchPage(BaseModel):
+    index: int
+    cid: int | None = None
+    part: str = ""
+
+
+class BatchReq(BaseModel):
+    url: str
+    title: str | None = None
+    bvid: str | None = None
+    pages: list[BatchPage]
+    language: str = "zh"
+    api_key: str | None = None
+    base_url: str | None = None
+    api_model: str | None = None
+    do_ai_clean: bool = True
+    style_prompt: str | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    vision: bool | None = None
+    vision_provider: str | None = None
+
+
+@app.post("/api/jobs/batch")
+def create_batch(payload: BatchReq):
+    """一键分P总结:为所选分P各建一个任务,共享 batch_id,按顺序排队执行。
+
+    返回 batch_id 与 jobs 列表(前端轮询 GET /api/batches/{batch_id} 查看进度)。
+    """
+    if not payload.url.strip() or not payload.pages:
+        raise HTTPException(400, "请提供视频链接与分P列表")
+    batch_id = uuid.uuid4().hex[:12]
+    base = payload.url.strip()
+    api_cfg = _api_config(payload.api_key, payload.base_url, payload.api_model,
+                          payload.style_prompt, payload.temperature,
+                          payload.max_tokens, payload.vision, payload.vision_provider)
+    total = len(payload.pages)
+    series_title = (payload.title or "").strip() or None
+    bvid = (payload.bvid or "").strip() or None
+    jobs = []
+    for pg in payload.pages:
+        job_id = uuid.uuid4().hex[:12]
+        task_dir = os.path.join(config.WORKSPACE, job_id)
+        os.makedirs(task_dir, exist_ok=True)
+        part = (pg.part or "").strip() or f"第 {pg.index} 集"
+        with JOBS_LOCK:
+            JOBS[job_id] = {
+                "id": job_id,
+                "status": "pending",
+                "progress": 0.0,
+                "msg": "排队中",
+                "title": "",
+                "url": _with_page(base, pg.index),
+                "markdown": None,
+                "srt": None,
+                "frames": [],
+                "dir": task_dir,
+                "api_config": api_cfg,
+                "language": payload.language,
+                "batch_id": batch_id,
+                "series_title": series_title,
+                "bvid": bvid,
+                "page_index": pg.index,
+                "part": part,
+                "page_count": total,
+            }
+        JOB_QUEUE.put(job_id)
+        jobs.append({"job_id": job_id, "index": pg.index, "part": part})
+    return {"batch_id": batch_id, "jobs": jobs}
+
+
+@app.get("/api/batches/{batch_id}")
+def batch_status(batch_id: str):
+    """批量任务进度:各分P的状态/进度/标题(按 P 序号排序)。"""
+    with JOBS_LOCK:
+        items = [j for j in JOBS.values() if j.get("batch_id") == batch_id]
+    items.sort(key=lambda j: j.get("page_index") or 0)
+    return {
+        "batch_id": batch_id,
+        "jobs": [{
+            "job_id": j["id"],
+            "index": j.get("page_index"),
+            "part": j.get("part") or "",
+            "status": j.get("status"),
+            "progress": j.get("progress") or 0,
+            "msg": j.get("msg") or "",
+            "title": j.get("title") or "",
+        } for j in items],
+    }
 
 
 @app.post("/api/jobs/upload")
@@ -359,6 +492,54 @@ def clean_all_cache():
     return total
 
 
+def _series_meta(job_id, url):
+    """分P系列信息:批量任务直接携带;单任务仅在链接带 ?p=N 时从 API 推导。"""
+    with JOBS_LOCK:
+        job = JOBS.get(job_id) or {}
+    if job.get("series_title"):
+        return {
+            "title": job["series_title"],
+            "bvid": job.get("bvid") or "",
+            "page": job.get("page_index") or 1,
+            "part": job.get("part"),
+            "total": job.get("page_count") or 1,
+        }
+    if not re.search(r"[?&]p=\d+", url or ""):
+        return None
+    from . import bilibili_api as bk
+    try:
+        if not bk.parse_bvid(url):
+            return None
+        info = bk.get_video_info(url)
+        if info and (info.get("page_count") or 1) > 1:
+            return {
+                "title": info.get("title") or "",
+                "bvid": info.get("bvid") or "",
+                "page": info.get("page_index") or 1,
+                "part": info.get("part"),
+                "total": info.get("page_count") or 1,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _series_md(job_id):
+    """任务的分P系列信息 → 写入笔记 frontmatter 的 series 字段(无则 None)。"""
+    with JOBS_LOCK:
+        job = JOBS.get(job_id) or {}
+    if not job.get("series_title"):
+        return None
+    out = {
+        "series_id": job.get("bvid") or "",
+        "series_title": job.get("series_title") or "",
+        "series_page": job.get("page_index") or 1,
+        "series_page_title": job.get("part") or "",
+        "series_total": job.get("page_count") or 1,
+    }
+    return {k: v for k, v in out.items() if v is not None and v != ""}
+
+
 def run_job(job_id, url, language):
     def progress(msg, pct):
         set_state(job_id, msg=msg, progress=round(pct, 3))
@@ -369,7 +550,16 @@ def run_job(job_id, url, language):
         set_state(job_id, status="running", msg="开始下载…")
         task_dir = JOBS[job_id]["dir"]
         media = download_and_prepare(url, task_dir, progress)
-        set_state(job_id, title=media["title"], frames=media["frames"])
+        # 分P系列:标题带 P 序号,并记录系列元数据(供笔记 frontmatter 与知识库合并)
+        title = media["title"]
+        series = _series_meta(job_id, url)
+        if series:
+            pi = series["page"]
+            part = (series.get("part") or f"第 {pi} 集").strip()
+            title = f"{series['title']} · P{pi} {part}"
+            set_state(job_id, series_title=series["title"], bvid=series["bvid"],
+                      page_index=pi, part=part, page_count=series["total"])
+        set_state(job_id, title=title, frames=media["frames"])
 
         pre_transcript = media.get("pre_transcript")
         if pre_transcript:
@@ -405,7 +595,7 @@ def run_job(job_id, url, language):
         _enrich_and_apply(job_id, task_dir, result, media.get("video"), progress)
 
         progress("生成 Markdown…", 0.99)
-        md = transcriber_md(media["title"], url, result)
+        md = transcriber_md(title, url, result, series=_series_md(job_id))
 
         # cleaned SRT from chapters (one cue per chapter)
         cleaned_srt = make_srt_from_chapters(result.get("chapters") or [])
@@ -494,9 +684,9 @@ def _enrich_and_apply(job_id, task_dir, result, video_path, progress):
     return JOBS[job_id].get("frames") or []
 
 
-def transcriber_md(title, url, result):
+def transcriber_md(title, url, result, series=None):
     from .markdown_builder import build_md
-    return build_md(title, url, result)
+    return build_md(title, url, result, series=series)
 
 
 class RecleanReq(BaseModel):
@@ -539,7 +729,7 @@ def run_reclean(job_id):
         _enrich_and_apply(job_id, task_dir, result, None, progress)
 
         progress("生成 Markdown…", 0.99)
-        md = transcriber_md(title, url, result)
+        md = transcriber_md(title, url, result, series=_series_md(job_id))
         cleaned_srt = make_srt_from_chapters(result.get("chapters") or [])
         with open(os.path.join(task_dir, "cleaned.srt"), "w", encoding="utf-8") as f:
             f.write(cleaned_srt)

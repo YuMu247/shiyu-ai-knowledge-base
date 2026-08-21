@@ -99,7 +99,7 @@ def _machine_layer(title, url, platform, result):
     })
 
 
-def _front_matter(title, url, platform, result):
+def _front_matter(title, url, platform, result, series=None):
     mm = result.get("mindmap") or {}
     themes = [c.get("title", "") for c in (mm.get("children") or []) if c.get("title")]
     fm = _sanitize({
@@ -112,10 +112,17 @@ def _front_matter(title, url, platform, result):
         "themes": themes,
         "summary": result.get("summary") or "",
     })
+    # 分P系列信息:知识库据此把同系列笔记合并为合集(sync_videolens.py)
+    if isinstance(series, dict):
+        for k in ("series_id", "series_title", "series_page",
+                  "series_page_title", "series_total"):
+            v = series.get(k)
+            if v is not None and v != "":
+                fm[k] = v
     return "---\n" + _dump(fm) + "---\n"
 
 
-def build_md(title: str, url: str, result: dict) -> str:
+def build_md(title: str, url: str, result: dict, series: dict | None = None) -> str:
     platform = "Bilibili" if (url or "").lower().find("bilibili") >= 0 else "视频"
     dur = result.get("duration_sec")
     meta = platform
@@ -126,7 +133,7 @@ def build_md(title: str, url: str, result: dict) -> str:
 
     body = []
     # 机器层 1:front-matter
-    body.append(_front_matter(title, url, platform, result).rstrip())
+    body.append(_front_matter(title, url, platform, result, series).rstrip())
     body.append("")
     body.append(f"🎬 {title}")
     body.append("")
