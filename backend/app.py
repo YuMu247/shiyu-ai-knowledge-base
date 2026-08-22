@@ -20,6 +20,14 @@ config.add_dll_dirs()
 
 app = FastAPI(title="视频转文字", version="1.0")
 
+# 知识库工作台 API（/api/notes、/api/notes/{id}、/api/notes/{id}/ask、/api/series/{sid}/overview）
+from .notes import router as notes_router  # noqa: E402
+
+app.include_router(notes_router)
+
+# 封面缓存静态服务（/covers/<bvid>.jpg）
+app.mount("/covers", StaticFiles(directory=config.COVERS_DIR), name="covers")
+
 # static: frontend + frames
 FRONTEND = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend")
 
@@ -90,6 +98,29 @@ def _with_page(url: str, index: int) -> str:
     return f"{url}&p={index}" if "?" in url else f"{url}?p={index}"
 
 
+def _cache_cover(info: dict) -> None:
+    """把 B站封面下载到本地缓存（covers/<bvid>.jpg），失败静默（卡片用渐变兜底）。"""
+    pic = (info.get("pic") or "").strip()
+    bvid = info.get("bvid") or ""
+    if not pic or not bvid:
+        return
+    if pic.startswith("//"):
+        pic = "https:" + pic
+    elif not pic.startswith("http"):
+        pic = "https:" + pic
+    dest = os.path.join(config.COVERS_DIR, f"{bvid}.jpg")
+    if os.path.isfile(dest):
+        return
+    try:
+        import httpx
+        r = httpx.get(pic, timeout=20)
+        if r.status_code == 200 and r.content:
+            with open(dest, "wb") as f:
+                f.write(r.content)
+    except Exception:
+        pass
+
+
 def get_model():
     global MODEL
     with MODEL_LOCK:
@@ -139,6 +170,7 @@ def resolve_video(payload: ResolveReq):
     if bk.parse_bvid(url):
         info = bk.get_video_info(url)
         if info:
+            _cache_cover(info)
             pages = []
             for i, pg in enumerate(info.get("pages") or [], start=1):
                 pages.append({

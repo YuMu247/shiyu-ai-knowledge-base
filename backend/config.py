@@ -145,6 +145,10 @@ FRAMES_DIR = os.path.join(WORKSPACE, "frames")
 os.makedirs(WORKSPACE, exist_ok=True)
 os.makedirs(FRAMES_DIR, exist_ok=True)
 
+# --- 封面本地缓存（/api/resolve 时下载，卡片墙用本地图，失败渐变兜底）---
+COVERS_DIR = os.path.join(WORKSPACE, "covers")
+os.makedirs(COVERS_DIR, exist_ok=True)
+
 # --- ffmpeg (imageio-ffmpeg ships a static binary) ---
 try:
     import imageio_ffmpeg
