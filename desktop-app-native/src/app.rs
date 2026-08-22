@@ -18,6 +18,7 @@ use crate::theme;
 enum View {
     Parse,
     Library,
+    Workbench,
     Publish,
     Settings,
 }
@@ -186,7 +187,7 @@ pub struct NoteCounts {
 }
 
 /// 单条笔记详情（含文档流块）。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Deserialize)]
 pub struct NoteDetail {
     pub entry: NoteCard,
     #[serde(default)] pub frontmatter: serde_json::Map<String, serde_json::Value>,
@@ -233,6 +234,8 @@ pub struct VideoLensApp {
     backend: Option<Backend>,
     http: Http,
     view: View,
+    /// 独立工作台视图（v0.6）：卡片墙 + 详情面板 + 精简工作流。
+    wb: crate::workbench::State,
     url_input: String,
     stage: ParseStage,
     backend_status: BackendStatus,
@@ -398,6 +401,7 @@ impl VideoLensApp {
 
         Self {
             backend,
+            wb: crate::workbench::State::new(http.clone()),
             http,
             view: View::Parse,
             url_input: String::new(),
@@ -1163,6 +1167,7 @@ impl VideoLensApp {
             for (v, kind, label) in [
                 (View::Parse, NavKind::Parse, "解析"),
                 (View::Library, NavKind::Library, "文库"),
+                (View::Workbench, NavKind::Library, "工作台"),
                 (View::Publish, NavKind::Publish, "发布"),
             ] {
                 if nav_item(ui, kind, label, self.view == v).clicked() {
@@ -1188,9 +1193,15 @@ impl VideoLensApp {
         match self.view {
             View::Parse => self.parse_view(ui),
             View::Library => self.library_view(ui),
+            View::Workbench => self.workbench_view(ui),
             View::Publish => self.publish_view(ui),
             View::Settings => self.settings_view(ui),
         }
+    }
+
+    /// 工作台（v0.6）视图：委托给自包含的 workbench 模块。
+    fn workbench_view(&mut self, ui: &mut egui::Ui) {
+        self.wb.show(ui);
     }
 
     fn parse_view(&mut self, ui: &mut egui::Ui) {
@@ -3058,6 +3069,15 @@ impl VideoLensApp {
         if self.active_note.as_ref().map(|d| d.entry.id.clone()) == Some(id.to_string()) {
             self.close_detail();
         }
+    }
+
+    /// 关闭应用级工作台详情面板（删除笔记时同步；本方法仅为既有引用补全）。
+    fn close_detail(&mut self) {
+        self.detail_slide_open = false;
+        self.active_note = None;
+        self.series_overview = None;
+        self.active_page = 0;
+        self.seek_sec = 0.0;
     }
 
     /// 请求加载一张本地图片（异步，去重）。

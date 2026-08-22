@@ -10,6 +10,7 @@ mod single_instance;
 mod state;
 mod styles;
 mod theme;
+mod workbench;
 
 fn main() -> eframe::Result {
     // 单实例：重复双击时唤起已运行窗口并退出，避免重复 spawn 后端。
