@@ -1202,12 +1202,17 @@ fn parse_detail(b: &str) -> Result<NoteDetail, String> {
     let entry: NoteCard =
         serde_json::from_value(v.get("entry").cloned().unwrap_or(serde_json::Value::Null))
             .map_err(|e| e.to_string())?;
-    let doc: Vec<DocBlock> =
-        serde_json::from_value(v.get("doc").cloned().unwrap_or(serde_json::Value::Array(vec![])))
-            .map_err(|e| e.to_string())?;
-    let structured: crate::http::Structured =
-        serde_json::from_value(v.get("structured").cloned().unwrap_or(serde_json::Value::Null))
-            .map_err(|e| e.to_string())?;
+    // 机器层 / 文档流为非关键字段：解析失败则优雅回退（不阻断详情面板展示）。
+    let doc: Vec<DocBlock> = v
+        .get("doc")
+        .cloned()
+        .and_then(|x| serde_json::from_value::<Vec<DocBlock>>(x).ok())
+        .unwrap_or_default();
+    let structured: crate::http::Structured = v
+        .get("structured")
+        .cloned()
+        .and_then(|x| serde_json::from_value::<crate::http::Structured>(x).ok())
+        .unwrap_or_default();
     let frontmatter = v
         .get("frontmatter")
         .cloned()
