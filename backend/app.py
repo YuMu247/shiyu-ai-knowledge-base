@@ -111,7 +111,7 @@ class NewJob(BaseModel):
     temperature: float | None = None
     max_tokens: int | None = None
     vision: bool | None = None               # True=强制开 / False=强制关 / None=自动探测
-    vision_provider: str | None = None       # "api"=LLM 多模态 / "modlens"=本机 modlens 视觉引擎
+    vision_provider: str | None = None       # "api"=LLM 多模态（DeepSeek 原生视觉）
 
 
 @app.get("/api/health")

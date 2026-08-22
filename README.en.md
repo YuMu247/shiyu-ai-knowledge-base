@@ -66,8 +66,9 @@ Three designs worth highlighting:
 2. **Machine-readable layer**: the body is for humans; the trailing machine layer is for machines —
    structured YAML describing chapters/key points/Q&A/glossary/timeline. `kb-rag/ingest.py` strips and
    parses it into structured metadata + `kind=machine` chunks, no second parsing needed.
-3. **One vision pipeline + one text pipeline**: text goes to the LLM API, frames go to a local vision
-   engine (modlens + a logged-in local CLI), so picture captions never interfere with the text.
+3. **One vision pipeline + one text pipeline**: text goes to the LLM API, frames go to the same API's
+   multimodal model (DeepSeek official automatically uses `deepseek-v4-flash-vision-exp`, decoupled from
+   the text model), so picture captions never interfere with the text.
 
 ## Architecture
 
@@ -104,9 +105,9 @@ cd desktop-app-native && cargo run --release
 `config.json` in the local user-data directory (`D:\VideoLens\config.json` on Windows by default,
 overridable via `VIDEOLENS_DATA_DIR`). **The repository contains no keys** — never commit that file.
 
-**Vision captions (optional)**: install [modlens](https://www.npmjs.com/package/@liustack/modlens)
-and use a logged-in `antigravity-cli` / `claude-cli` for picture understanding; skipped automatically
-when unavailable.
+**Vision captions**: frames go to the configured API's multimodal model — DeepSeek official endpoints
+automatically use `deepseek-v4-flash-vision-exp` (decoupled from the text model, no extra config);
+other OpenAI-compatible endpoints are probed for image support and skipped when unavailable.
 
 ## Packaging
 
@@ -132,10 +133,9 @@ cd desktop-app-native && cargo build --release
 ```
 shiyu/
 ├── backend/                 # FastAPI backend: download/transcribe/clean/summarize/export/publish
-│   ├── cleaner.py           #   chunked map-reduce cleaning pipeline & prompts
+│   ├── cleaner.py           #   chunked map-reduce cleaning pipeline & prompts (incl. keyframe captions API)
 │   ├── markdown_builder.py  #   dual text layers (human + machine-readable)
 │   ├── pdf_export.py        #   PDF export (graphical mind map)
-│   ├── vision.py            #   keyframe vision captions (modlens)
 │   └── ...
 ├── desktop-app-native/      # Rust/egui native shell
 ├── packaging/               # PyInstaller spec

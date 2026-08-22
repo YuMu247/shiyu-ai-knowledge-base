@@ -2087,25 +2087,16 @@ impl VideoLensApp {
                                 .vision_provider
                                 .clone()
                                 .filter(|p| !p.is_empty())
-                                .unwrap_or_else(|| "modlens".to_string());
+                                .unwrap_or_else(|| "api".to_string());
                             ui.add_enabled_ui(vision_choice != 2, |ui| {
                                 egui::ComboBox::from_id_salt("vision_provider")
-                                    .selected_text(if prov == "api" {
-                                        "API 多模态模型"
-                                    } else {
-                                        "modlens（本地，免 API Key）"
-                                    })
+                                    .selected_text("API 多模态（DeepSeek 原生视觉）")
                                     .width(250.0)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut prov,
-                                            "modlens".to_string(),
-                                            "modlens（本地，免 API Key）",
-                                        );
-                                        ui.selectable_value(
-                                            &mut prov,
                                             "api".to_string(),
-                                            "API 多模态模型",
+                                            "API 多模态（DeepSeek 原生视觉）",
                                         );
                                     });
                             });
@@ -2116,7 +2107,7 @@ impl VideoLensApp {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(
-                                        "画面理解与文本总结走两套引擎：modlens 用本机 antigravity-cli / claude-cli 的登录态分析关键帧（不花 API 额度）；「API 多模态模型」则把图片发给所配 API（需模型支持图片）。文本总结始终走上方 API 配置。",
+                                        "画面理解走所配 API 的多模态模型：DeepSeek 官方自动用 deepseek-v4-flash-vision-exp 分析关键帧（文本总结仍用上方配置的模型）；其他 OpenAI 兼容接口自动探测图片能力，不支持则跳过图注。",
                                     )
                                     .color(theme::muted())
                                     .size(11.5),

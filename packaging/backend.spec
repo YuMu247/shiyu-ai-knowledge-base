@@ -3,8 +3,11 @@
 import os
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
 
-# 项目根 = spec 所在目录的上级(开源可移植,不写死机器路径)
-PROJECT_ROOT = os.path.dirname(os.path.dirname(SPECPATH))
+# 项目根 = spec 所在目录的上级(开源可移植,不写死机器路径)。
+# SPECPATH 在不同 PyInstaller 版本/调用方式下可能是「目录」或「spec 文件全路径」,
+# 统一归一化为 spec 所在目录再取上级;不能直接用 dirname 两次(会多减一层)。
+SPEC_DIR = os.path.abspath(SPECPATH) if os.path.isdir(SPECPATH) else os.path.dirname(os.path.abspath(SPECPATH))
+PROJECT_ROOT = os.path.dirname(SPEC_DIR)
 
 datas = []
 binaries = []
@@ -42,9 +45,9 @@ hiddenimports += [
     'uvicorn.protocols.http.h11_impl', 'uvicorn.protocols.websockets',
     'uvicorn.protocols.websockets.auto', 'uvicorn.lifespan', 'uvicorn.lifespan.on',
     'asyncio', 'anyio',
-    'backend.app', 'backend.config', 'backend.transcriber', 'backend.downloader',
-    'backend.cleaner', 'backend.markdown_builder', 'backend.bilibili_api',
-    'backend.pdf_export', 'backend.nodetools', 'backend.vision',
+    'backend', 'backend.app', 'backend.config', 'backend.transcriber',
+    'backend.downloader', 'backend.cleaner', 'backend.markdown_builder',
+    'backend.bilibili_api', 'backend.pdf_export', 'backend.nodetools',
 ]
 
 a = Analysis(

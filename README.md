@@ -63,7 +63,7 @@ B站/抖音链接 ──▶ 解析(字幕优先/DASH流) ──▶ 下载音视�
 
 1. **分块 map-reduce 清洗**:长视频字幕按语义切块,每块独立做「知识提炼 + 文本清理 + 摘要」,再由主题层聚合去重、总成结构化卡片。避免整篇一次性总结丢信息、跑题。
 2. **机器可读层**:笔记正文给「人」读;文末机器可读层给「机器」读 —— 结构化 YAML 完整描述章节/要点/问答/术语/时间轴,`kb-rag/ingest.py` 会自动剥离并按 `kind=machine` 分块入库,无需二次解析。
-3. **一套图片分析 + 一套文本分析**:文本走 LLM API,画面理解走本地视觉引擎(modlens + 本机登录态 CLI),关键帧图注与正文互不干扰。
+3. **一套图片分析 + 一套文本分析**:文本走 LLM API,画面理解走同 API 的多模态模型(DeepSeek 官方自动用 `deepseek-v4-flash-vision-exp`,与文本模型解耦),关键帧图注与正文互不干扰。
 
 ## 架构
 
@@ -102,8 +102,9 @@ cd desktop-app-native && cargo run --release
 `config.json`(`Windows` 默认 `D:\VideoLens\config.json`,可经 `VIDEOLENS_DATA_DIR` 覆盖),
 **仓库代码不含任何密钥**,请勿把该文件提交到任何公开位置。
 
-**视觉图注(可选)**:安装 [`modlens`](https://www.npmjs.com/package/@liustack/modlens)
-并用本机登录态的 `antigravity-cli` / `claude-cli` 提供视觉能力;未安装时自动跳过图注。
+**视觉图注**:画面理解走所配 API 的多模态模型——DeepSeek 官方接口自动使用
+`deepseek-v4-flash-vision-exp` 分析关键帧(与文本模型解耦,无需额外配置);
+其他 OpenAI 兼容接口自动探测图片能力,不支持时跳过图注。
 
 ## 打包发布
 
@@ -134,10 +135,9 @@ cd desktop-app-native && cargo build --release
 ```
 shiyu/
 ├── backend/                 # FastAPI 后端:下载/转录/清洗/总结/导出/发布
-│   ├── cleaner.py           #   分块 map-reduce 清洗流水线与提示词
+│   ├── cleaner.py           #   分块 map-reduce 清洗流水线与提示词(含关键帧图注 API)
 │   ├── markdown_builder.py  #   双文本层(人读 + 机器可读层)构建
 │   ├── pdf_export.py        #   PDF 导出(图形化思维导图)
-│   ├── vision.py            #   关键帧视觉图注(modlens)
 │   └── ...
 ├── desktop-app-native/      # Rust/egui 原生壳
 ├── packaging/               # PyInstaller 打包配置

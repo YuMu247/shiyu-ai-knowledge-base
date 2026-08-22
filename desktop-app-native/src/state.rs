@@ -50,7 +50,7 @@ pub struct Config {
     #[serde(default)] pub max_tokens: Option<u32>,
     /// 关键帧画面分析：Some(true)=开 / Some(false)=关 / None=自动探测模型能力。
     #[serde(default)] pub vision: Option<bool>,
-    /// 画面分析引擎：Some("modlens")=本机 modlens 视觉引擎 / None 或 "api"=LLM 多模态。
+    /// 画面分析引擎：None 或 "api"=LLM 多模态（DeepSeek 原生视觉）。
     #[serde(default)] pub vision_provider: Option<String>,
     // 外观：主色/背景色/深色模式/背景图片/字号缩放
     #[serde(default)] pub accent: Option<String>,      // "#RRGGBB"

@@ -174,6 +174,8 @@ def _model_supports_vision(api_config) -> bool | None:
         return True
     if explicit is False:
         return False
+    if "deepseek" in (api_config.get("base_url") or "").lower():
+        return True  # DeepSeek 官方 API 视觉模型固定可用，无需探测
     model = (api_config.get("model") or "").lower()
     if model in _VISION_CACHE:
         return _VISION_CACHE[model]
@@ -208,8 +210,14 @@ def _chat_text(api_config, system, user, temperature, max_tokens, timeout=240):
 def _chat_impl(api_config, system, user, temperature, max_tokens,
                images=None, timeout=240, as_json=True):
     base_url = api_config.get("base_url") or "https://api.openai.com/v1"
+    is_deepseek = "deepseek" in base_url.lower()
+    # 视觉模型与文本模型解耦：DeepSeek 官方视觉请求固定走视觉模型，
+    # 文本模型（如 deepseek-v4-flash）不支持图片，避免误用导致 400。
+    model = api_config.get("model") or "gpt-4o-mini"
+    if images and is_deepseek:
+        model = api_config.get("vision_model") or "deepseek-v4-flash-vision-exp"
     body = {
-        "model": api_config.get("model") or "gpt-4o-mini",
+        "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -234,7 +242,7 @@ def _chat_impl(api_config, system, user, temperature, max_tokens,
         if len(parts) > 1:
             body["messages"][1]["content"] = parts
     # DeepSeek V4 默认思考模式会吃满 max_tokens，结构化 JSON 场景显式关掉。
-    if "deepseek" in base_url.lower():
+    if is_deepseek:
         body["thinking"] = {"type": "disabled"}
     headers = {"Authorization": f"Bearer {api_config['api_key']}"}
     url = base_url.rstrip("/") + "/chat/completions"
@@ -393,20 +401,17 @@ _CAPTION_SYS = """你是画面理解助手。你会收到若干张按时间顺�
 def caption_frames(api_config, frames):
     """为关键帧生成画面说明。frames: [(path, mmss)]，最多取 8 张。
 
-    provider 两套方案：
-    - "modlens"：本机 modlens 视觉引擎（antigravity-cli/claude-cli 登录态，免 API Key）
-    - "api"（默认）：把图片发给 LLM API 的多模态模型（自动探测能力）
+    画面理解统一走所配 API 的多模态模型（DeepSeek 官方为
+    deepseek-v4-flash-vision-exp，自动解耦文本模型；其他 OpenAI 兼容
+    接口用「文本模型 + 自动探测图片能力」，不支持则静默降级）。
     返回 {caption 列表(与 frames 等长) | None(不可用)}；失败静默降级。
     """
     if not frames:
         return None
-    provider = (api_config.get("vision_provider") or "modlens").strip().lower()
-    if provider == "modlens":
-        from . import vision
-        try:
-            return vision.caption_frames_modlens(frames[:8])
-        except Exception:
-            return None
+    # 旧配置里的 "modlens" 等同 "api"：modlens 本地引擎已移除。
+    provider = (api_config.get("vision_provider") or "api").strip().lower()
+    if provider != "api":
+        provider = "api"
     if _model_supports_vision(api_config) is False:
         return None
     sel = frames[:8]
