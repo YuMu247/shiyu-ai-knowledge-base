@@ -12,7 +12,7 @@ from collections import defaultdict
 
 import chromadb
 
-from kb_rag import CHROMA_DIR, embed_batch, ollama_ready
+from kb_rag import chroma_dir, embed_batch, ollama_ready
 
 COLLECTION = "knowledge_base"
 
@@ -23,7 +23,7 @@ except Exception:
 
 
 def get_col():
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    client = chromadb.PersistentClient(path=str(chroma_dir()))
     return client.get_collection(COLLECTION)
 
 

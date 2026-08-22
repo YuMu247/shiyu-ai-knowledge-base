@@ -34,7 +34,19 @@ def main():
     ap.add_argument("urls_file", help="每行一个 URL 的文本文件")
     ap.add_argument("--out", default="out", help="输出目录")
     ap.add_argument("--delay", type=float, default=1.5, help="请求间隔秒数(礼貌抓取)")
+    ap.add_argument("--parser", default="markdownify", choices=["markdownify", "markitdown"],
+                    help="网页→Markdown 解析器:markdownify=轻量内置;"
+                         "markitdown=更强的文档感知解析(需 pip install markitdown)")
     args = ap.parse_args()
+
+    def to_markdown(raw: str) -> str:
+        if args.parser == "markitdown":
+            try:
+                from markitdown import MarkItDown
+                return MarkItDown().convert_text(raw).text_content or ""
+            except ImportError:
+                raise SystemExit("pip install markitdown 后重试(或改用 --parser markdownify)")
+        return markdownify(raw, heading_style="ATX")
 
     urls_file = Path(args.urls_file)
     if not urls_file.exists():
@@ -52,7 +64,7 @@ def main():
             raw = getattr(page, "html_content", None) or page.body
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8", errors="replace")
-            md = markdownify(raw, heading_style="ATX")
+            md = to_markdown(raw)
             fname = slug(url, i)
             (out / fname).write_text(f"# 来源: {url}\n\n抓取时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n{md}", "utf-8")
             print(f"[{i}/{len(urls)}] OK   {url}  ->  {fname}")

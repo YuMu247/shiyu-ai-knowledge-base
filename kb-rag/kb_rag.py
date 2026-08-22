@@ -8,6 +8,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 import requests
@@ -15,8 +16,87 @@ import requests
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 EMBED_MODEL = os.environ.get("KB_EMBED_MODEL", "bge-m3")
 
-CHROMA_DIR = Path(__file__).parent / "chroma"
+# ── 版本化向量库 ──────────────────────────────────────────────────────────
+# 布局: chroma/current.txt(内容=生效版本目录名,v1/v2…) + chroma/v1/ chroma/v2/
+# ingest 采用「复制当前库→新版本目录→应用变更→验证→原子切换」,失败自动回滚;
+# 读取方(query/related/ingest 只读路径)一律走 chroma_dir(),永不直接写当前库。
+CHROMA_ROOT = Path(__file__).parent / "chroma"
+CURRENT_LINK = CHROMA_ROOT / "current.txt"
 MANIFEST = Path(__file__).parent / "manifest.json"
+
+
+def _version_of(name: str) -> int:
+    try:
+        return int(name.lstrip("v"))
+    except ValueError:
+        return 0
+
+
+def _migrate_legacy() -> Path:
+    """一次性迁移旧布局(chroma/ 下直接是库文件)到 v1 + current.txt。幂等。"""
+    v1 = CHROMA_ROOT / "v1"
+    if v1.is_dir() and (v1 / "chroma.sqlite3").exists():
+        CURRENT_LINK.write_text("v1", "utf-8")
+        return v1
+    v1.mkdir(parents=True, exist_ok=True)
+    for entry in list(CHROMA_ROOT.iterdir()):
+        if entry.name in {"v1", "current.txt"} or entry.name.startswith("v"):
+            continue
+        target = v1 / entry.name
+        if entry.is_dir():
+            os.replace(entry, target)
+        else:
+            os.replace(entry, target)
+    CURRENT_LINK.write_text("v1", "utf-8")
+    return v1
+
+
+def chroma_dir() -> Path:
+    """返回当前生效的向量库版本目录(读取方入口)。"""
+    if CURRENT_LINK.exists():
+        name = (CURRENT_LINK.read_text("utf-8").strip() or "v1")
+        return CHROMA_ROOT / name
+    if (CHROMA_ROOT / "chroma.sqlite3").exists():
+        return _migrate_legacy()
+    return CHROMA_ROOT / "v1"
+
+
+def chroma_next() -> Path:
+    """返回下一个待写入的版本目录(已清空/不存在)。"""
+    cur = chroma_dir()
+    n = _version_of(cur.name) + 1
+    return CHROMA_ROOT / f"v{n}"
+
+
+def chroma_switch(new_dir: Path) -> None:
+    """原子切换生效版本:先写 tmp 再 os.replace。"""
+    tmp = CURRENT_LINK.with_suffix(".txt.tmp")
+    tmp.write_text(new_dir.name, "utf-8")
+    os.replace(tmp, CURRENT_LINK)
+
+
+def chroma_retire(keep: int = 2) -> None:
+    """清理过旧版本目录:保留当前生效版 + 最近 keep-1 代,删除更老的。"""
+    cur = chroma_dir().resolve()
+    versions = sorted(
+        (p for p in CHROMA_ROOT.iterdir() if p.is_dir() and p.name.startswith("v")),
+        key=lambda p: _version_of(p.name),
+        reverse=True,
+    )
+    recent = [p for p in versions if p.resolve() != cur][:max(0, keep - 1)]
+    keep_names = {cur.name, *[p.name for p in recent]}
+    for old in versions:
+        if old.name in keep_names or old.resolve() == cur:
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def chroma_copy_to(new_dir: Path) -> None:
+    """复制当前库到新版本目录(基础数据不动,变更只发生在副本上)。"""
+    if new_dir.exists():
+        shutil.rmtree(new_dir, ignore_errors=True)
+    chroma_dir().mkdir(parents=True, exist_ok=True)
+    shutil.copytree(chroma_dir(), new_dir)
 
 # 中文友好分隔符,优先按段落/句子切,最后按字符硬切
 SEPARATORS = ["\n\n", "\n", "。", "!", "?", ".", " ", ""]

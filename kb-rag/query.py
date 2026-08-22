@@ -10,7 +10,7 @@ import sys
 
 import chromadb
 
-from kb_rag import CHROMA_DIR, embed_batch, ollama_ready
+from kb_rag import chroma_dir, embed_batch, ollama_ready
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -30,7 +30,7 @@ def main():
     if not ollama_ready():
         sys.exit("Ollama 未运行。请先启动:ollama serve(或打开 Ollama 桌面端)。")
 
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    client = chromadb.PersistentClient(path=str(chroma_dir()))
     try:
         col = client.get_collection(COLLECTION)
     except Exception:
