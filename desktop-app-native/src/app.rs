@@ -106,6 +106,12 @@ enum UiEvent {
     /// AI 成本估算结果：(结果, 等待确认的提交快照)。
     CostEstimate(Result<serde_json::Value, String>, CostConfirm),
     Toast(String),
+    /// 知识库卡片墙索引（GET /api/notes）。
+    NoteIndex(Result<Vec<NoteCard>, String>),
+    /// 单条笔记详情（GET /api/notes/{id}）。
+    NoteDetailLoaded(Result<NoteDetail, String>),
+    /// 系列概览（GET /api/series/{sid}/overview）。
+    SeriesOverview(Result<SeriesOverview, String>),
 }
 
 /// 等待用户确认的 AI 成本提交（提交按钮先查价,确认后才真正提交）。
@@ -121,6 +127,106 @@ struct CostConfirm {
 
 enum ImageMsg {
     Loaded(String, Result<egui::ColorImage, String>),
+}
+
+// ---------------- 文库工作台（v0.6）数据模型 ----------------
+// 来自后端 /api/notes 系端点，仅视图使用，不改后端。
+
+/// 卡片墙索引条目。
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct NoteCard {
+    pub id: String,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub source: String,
+    #[serde(default)] pub platform: String,
+    #[serde(default)] pub created_at: u64,
+    #[serde(default)] pub date: String,
+    #[serde(default)] pub pinned: bool,
+    #[serde(default)] pub kind: String,      // "series" | "single"
+    #[serde(default)] pub series: Option<NoteSeries>,
+    #[serde(default)] pub tags: Vec<String>,
+    #[serde(default)] pub category: String,  // "gold"|"blue"|"purple"|"orange"|"indigo"
+    #[serde(default)] pub status: String,    // "ok" | "pending"
+    #[serde(default)] pub cover: Option<String>,
+    /// duration_sec 后端可能是数字或字符串（frontmatter），用 Value 宽容解析。
+    #[serde(default)] pub duration_sec: Option<serde_json::Value>,
+    #[serde(default)] pub summary: String,
+    #[serde(default)] pub counts: NoteCounts,
+}
+
+impl NoteCard {
+    pub fn duration(&self) -> f32 {
+        match &self.duration_sec {
+            Some(v) => v.as_f64().unwrap_or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            }) as f32,
+            None => 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct NoteSeries {
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub page: Option<String>,
+    #[serde(default)] pub page_title: String,
+    #[serde(default)] pub total: Option<String>,
+}
+
+/// count 子对象：mindmap/timeline/qa/glossary。
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct NoteCounts {
+    #[serde(default)] pub mindmap: u32,
+    #[serde(default)] pub timeline: u32,
+    #[serde(default)] pub qa: u32,
+    #[serde(default)] pub glossary: u32,
+}
+
+/// 单条笔记详情（含文档流块）。
+#[derive(Clone, Default)]
+pub struct NoteDetail {
+    pub entry: NoteCard,
+    #[serde(default)] pub frontmatter: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)] pub structured: Structured,
+    #[serde(default)] pub doc: Vec<DocBlock>,
+    #[serde(default)] pub frames: Vec<String>,
+}
+
+/// 人读层 markdown 解析成的文档流块。
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct DocBlock {
+    #[serde(rename = "type", default)] pub block_type: String, // heading|para|bullet|code
+    #[serde(default)] pub text: String,
+    #[serde(default)] pub time: Option<DocTime>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct DocTime {
+    #[serde(default)] pub mmss: String,
+    #[serde(default)] pub sec: u32,
+}
+
+/// 系列概览。
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct SeriesOverview {
+    #[serde(default)] pub series_title: String,
+    #[serde(default)] pub total: u32,
+    #[serde(default)] pub done: u32,
+    #[serde(default)] pub pages: Vec<SeriesPage>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct SeriesPage {
+    #[serde(default)] pub page: Option<String>,
+    #[serde(default)] pub page_title: String,
+    #[serde(default)] pub note_id: String,
+    #[serde(default)] pub status: String,
+    #[serde(default)] pub date: String,
+    #[serde(default)] pub duration_sec: Option<serde_json::Value>,
+    #[serde(default)] pub summary: String,
 }
 
 pub struct VideoLensApp {
@@ -189,6 +295,27 @@ pub struct VideoLensApp {
     debug_loaded: bool,
     shot_requested: usize,
     shot_saved: usize,
+    // 文库工作台（v0.6）：卡片墙索引
+    notes_index: Option<Vec<NoteCard>>,
+    notes_loading: bool,
+    notes_error: Option<String>,
+    notes_dirty: bool,
+    // 文库工作台：详情面板
+    active_note: Option<NoteDetail>,
+    active_note_loading: bool,
+    active_note_error: Option<String>,
+    /// 详情面板是否展开（关闭时保持数据做退场动画，t=0 后清空）。
+    detail_slide_open: bool,
+    /// 当前选中分P（0=总览，>0 = 第 N 个分P）。
+    active_page: usize,
+    /// 当前系列概览（仅 kind=series 时有）。
+    series_overview: Option<SeriesOverview>,
+    /// 视频预览条定位（秒）。
+    seek_sec: f32,
+    /// 文库卡片墙筛选：all / series / single / book。
+    library_kind: String,
+    /// 封面图片 key（避免重复请求）。
+    cover_fallback: bool,
 }
 
 /// 把 AI 配置字段写入请求体(只带非空字段,改设置即生效;单任务/批量共用)。
@@ -319,6 +446,19 @@ impl VideoLensApp {
             debug_loaded: false,
             shot_requested: 0,
             shot_saved: 0,
+            notes_index: None,
+            notes_loading: false,
+            notes_error: None,
+            notes_dirty: false,
+            active_note: None,
+            active_note_loading: false,
+            active_note_error: None,
+            detail_slide_open: false,
+            active_page: 0,
+            series_overview: None,
+            seek_sec: 0.0,
+            library_kind: "all".to_string(),
+            cover_fallback: false,
         }
     }
 
@@ -501,6 +641,8 @@ impl VideoLensApp {
                 UiEvent::BgImagePicked(None) => {}
                 UiEvent::HistorySaved(e) => {
                     self.history.insert(e);
+                    // 文库卡片墙随保存刷新
+                    self.notes_dirty = true;
                 }
                 UiEvent::PublishResult(ok, msg, url) => {
                     self.publish_result = Some((ok, msg, url));
@@ -518,6 +660,33 @@ impl VideoLensApp {
                             self.toast = Some((format!("成本估算失败,直接提交:{msg}"), Instant::now()));
                             self.run_cost_submit(snapshot);
                         }
+                    }
+                }
+                UiEvent::NoteIndex(r) => {
+                    self.notes_loading = false;
+                    match r {
+                        Ok(notes) => {
+                            self.notes_index = Some(notes);
+                            self.notes_error = None;
+                            self.notes_dirty = false;
+                        }
+                        Err(e) => self.notes_error = Some(e),
+                    }
+                }
+                UiEvent::NoteDetailLoaded(r) => {
+                    self.active_note_loading = false;
+                    match r {
+                        Ok(d) => {
+                            self.active_note = Some(d);
+                            self.active_note_error = None;
+                        }
+                        Err(e) => self.active_note_error = Some(e),
+                    }
+                }
+                UiEvent::SeriesOverview(r) => {
+                    match r {
+                        Ok(ov) => self.series_overview = Some(ov),
+                        Err(_) => self.series_overview = None,
                     }
                 }
             }
@@ -2881,9 +3050,13 @@ impl VideoLensApp {
 
     fn delete_history(&mut self, id: &str) {
         self.history.remove(id);
+        self.notes_dirty = true;
         if self.selected_history.as_deref() == Some(id) {
             self.selected_history = None;
             self.detail = None;
+        }
+        if self.active_note.as_ref().map(|d| d.entry.id.clone()) == Some(id.to_string()) {
+            self.close_detail();
         }
     }
 
