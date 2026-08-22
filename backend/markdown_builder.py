@@ -6,6 +6,7 @@
 - 机器可读层：文首 YAML front-matter（元信息）+ 文末 📦 机器可读层（结构化全文,
   fenced YAML）。知识库/Agent 解析机器层即可,与人读正文互不干扰。
 """
+import re
 import time
 
 from .cleaner import fmt_mmss
@@ -33,7 +34,31 @@ def _node_icon(node):
     return _TYPE_EMOJI.get(node.get("type") or "", "•")
 
 
-def _mindmap_lines(node, depth):
+def _tlink(url: str, mmss: str) -> str:
+    """把 mm:ss 时间点转成可点击的「来源 mm:ss」B站跳转链接。
+
+    形如 [来源 12:34](https://www.bilibili.com/video/BVxxx?t=754);
+    分P链接保留 p 参数(p=2&t=…)。非 B站平台/非法时间原样返回文本。
+    """
+    if not url or not mmss:
+        return (mmss or "").strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", mmss.strip())
+    if not m:
+        return (mmss or "").strip()
+    if m.group(3) is not None:
+        sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    else:
+        # mm:ss(两段=分:秒,三段才为时:分:秒,避免 12:34 被当作 12小时34分)
+        sec = int(m.group(1)) * 60 + int(m.group(2))
+    base, _, query = url.partition("?")
+    if "bilibili.com/video/" not in base:
+        return (mmss or "").strip()
+    qs = "&".join(q for q in query.split("&") if q and not q.startswith("t="))
+    sep = "?" if not qs else "&"
+    return f"[来源 {mmss}]({base}{('?' + qs) if qs else ''}{sep}t={sec})"
+
+
+def _mindmap_lines(node, depth, url=""):
     """把富思维导图树转成 Markdown 嵌套列表行。"""
     lines = []
     pad = "  " * depth
@@ -45,11 +70,11 @@ def _mindmap_lines(node, depth):
     if detail:
         label += f" — {detail}"
     if time_s:
-        label += f"（{time_s}）"
+        label += f"（{_tlink(url, time_s)}）"
     if node.get("children"):
         lines.append(f"{pad}- {icon} **{title}**")
         for c in node["children"]:
-            lines.extend(_mindmap_lines(c, depth + 1))
+            lines.extend(_mindmap_lines(c, depth + 1, url))
     elif label:
         lines.append(f"{pad}- {icon} {label}")
     return lines
@@ -206,7 +231,7 @@ def build_md(title: str, url: str, result: dict, series: dict | None = None) -> 
                 if p.get("quote"):
                     line += f"：{p['quote']}"
                 if p.get("time"):
-                    line += f"（{p['time']}）"
+                    line += f"（{_tlink(url, p['time'])}）"
                 body.append(line)
             body.append("")
         body.append("---")
@@ -263,7 +288,7 @@ def build_md(title: str, url: str, result: dict, series: dict | None = None) -> 
         body.append("🗺 思维导图")
         body.append("")
         for c in children:
-            body.extend(_mindmap_lines(c, 0))
+            body.extend(_mindmap_lines(c, 0, url))
         body.append("")
         body.append("---")
         body.append("")
@@ -274,7 +299,7 @@ def build_md(title: str, url: str, result: dict, series: dict | None = None) -> 
     tl = result.get("timeline") or []
     if tl:
         for t in tl:
-            line = f"{t.get('time', '')} {t.get('title', '')}"
+            line = f"{_tlink(url, t.get('time', ''))} {t.get('title', '')}"
             if t.get("desc"):
                 line += f" — {t['desc']}"
             body.append(line)
@@ -291,7 +316,9 @@ def build_md(title: str, url: str, result: dict, series: dict | None = None) -> 
     body.append("◈ 完整正文（AI 润色，含时间戳）")
     body.append("")
     for c in (result.get("chapters") or []):
-        body.append(f"**【{fmt_mmss(c['start'])} - {fmt_mmss(c['end'])}】{c.get('title', '')}**")
+        start_link = _tlink(url, fmt_mmss(c.get("start", 0))) if c.get("start") is not None else ""
+        end_mmss = fmt_mmss(c.get("end", 0)) if c.get("end") is not None else ""
+        body.append(f"**【{start_link} - {end_mmss}】{c.get('title', '')}**")
         body.append("")
         body.append((c.get("polished") or c.get("text") or "").strip())
         body.append("")

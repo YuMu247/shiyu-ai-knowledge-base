@@ -103,7 +103,20 @@ enum UiEvent {
     BgImagePicked(Option<PathBuf>),
     /// 发布结果：(ok, 消息, 文档链接)。
     PublishResult(bool, String, Option<String>),
+    /// AI 成本估算结果：(结果, 等待确认的提交快照)。
+    CostEstimate(Result<serde_json::Value, String>, CostConfirm),
     Toast(String),
+}
+
+/// 等待用户确认的 AI 成本提交（提交按钮先查价,确认后才真正提交）。
+#[derive(Clone)]
+struct CostConfirm {
+    url: String,
+    title: String,
+    bvid: String,
+    /// 空 = 单任务提交;非空 = 批量分P提交(每项 {index,cid,part})。
+    pages: Vec<serde_json::Value>,
+    est: serde_json::Value,
 }
 
 enum ImageMsg {
@@ -160,6 +173,10 @@ pub struct VideoLensApp {
     mm_view_map: bool,
     // 发布结果对话框：(ok, 消息, 文档链接)
     publish_result: Option<(bool, String, Option<String>)>,
+    // AI 成本确认弹窗(提交前估算):Some=等待用户确认
+    cost_confirm: Option<CostConfirm>,
+    // 最近一次解析的整视频时长(秒),成本估算兜底用
+    last_duration_sec: f64,
     // 命令面板（Ctrl+K）
     palette_open: bool,
     palette_query: String,
@@ -292,6 +309,8 @@ impl VideoLensApp {
             mm_collapsed: HashSet::new(),
             mm_view_map: true,
             publish_result: None,
+            cost_confirm: None,
+            last_duration_sec: 0.0,
             palette_open: false,
             palette_query: String::new(),
             pending_drop: None,
@@ -311,6 +330,7 @@ impl VideoLensApp {
                 UiEvent::Resolved(Ok(r)) => {
                     // 分P勾选默认全选
                     self.page_checked = vec![true; r.pages.len()];
+                    self.last_duration_sec = r.duration as f64;
                     self.stage = ParseStage::Resolved(r);
                 }
                 UiEvent::Resolved(Err(e)) => self.stage = ParseStage::Error(e),
@@ -488,6 +508,18 @@ impl VideoLensApp {
                 UiEvent::Toast(msg) => {
                     self.toast = Some((msg, Instant::now() + Duration::from_secs(4)));
                 }
+                UiEvent::CostEstimate(r, snapshot) => {
+                    match r {
+                        Ok(est) => {
+                            self.cost_confirm = Some(CostConfirm { est, ..snapshot });
+                        }
+                        Err(msg) => {
+                            // 估算接口不可用(旧后端/网络)也允许直接提交,不阻塞用户
+                            self.toast = Some((format!("成本估算失败,直接提交:{msg}"), Instant::now()));
+                            self.run_cost_submit(snapshot);
+                        }
+                    }
+                }
             }
         }
     }
@@ -612,6 +644,64 @@ impl VideoLensApp {
         });
     }
 
+    /// 提交前查价:按已勾选分P的时长估算 AI 成本,弹窗确认后才真正提交。
+    /// 单任务 pages 为空;批量任务 pages 为 [{index,cid,part}]。
+    fn request_cost_confirm(&mut self, url: String, title: String, bvid: String,
+                            pages: Vec<serde_json::Value>) {
+        if url.is_empty() {
+            return;
+        }
+        // 收集时长(已勾选分P的 duration;解析结果里拿)
+        let mut durations: Vec<f64> = Vec::new();
+        if let ParseStage::Resolved(r) = &self.stage {
+            for (i, p) in r.pages.iter().enumerate() {
+                let checked = p.index <= 1 || self.page_checked.get(i).copied().unwrap_or(true);
+                if pages.is_empty() {
+                    // 单任务:只取第 1P 时长
+                    if p.index == 1 {
+                        durations.push(p.duration as f64);
+                    }
+                } else if checked {
+                    durations.push(p.duration as f64);
+                }
+            }
+        }
+        if durations.is_empty() && self.last_duration_sec > 0.0 {
+            durations.push(self.last_duration_sec);
+        }
+        let snapshot = CostConfirm {
+            url,
+            title,
+            bvid,
+            pages,
+            est: serde_json::Value::Null,
+        };
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let cfg = self.fresh_config();
+        thread::spawn(move || {
+            let mut obj = serde_json::Map::new();
+            obj.insert("durations".into(), serde_json::Value::Array(
+                durations.into_iter().map(|d| serde_json::json!(d)).collect()));
+            obj.insert("vision".into(), if cfg.vision == Some(true) || cfg.vision.is_none() { serde_json::json!(true) } else { serde_json::json!(false) });
+            insert_api_config(&mut obj, &cfg);
+            let payload = serde_json::Value::Object(obj);
+            let r = http.post_json("/api/jobs/cost-estimate", &payload)
+                .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).map_err(|e| e.to_string()))
+                .map(|v| v.get("est").cloned().unwrap_or(v));
+            let _ = tx.send(UiEvent::CostEstimate(r, snapshot));
+        });
+    }
+
+    /// 用户已确认/估算失败回退:执行实际提交。
+    fn run_cost_submit(&mut self, cc: CostConfirm) {
+        if cc.pages.is_empty() {
+            self.submit_url(cc.url);
+        } else {
+            self.submit_batch_pages(cc.url, cc.title, cc.bvid, cc.pages);
+        }
+    }
+
     /// 一键分P总结:把勾选的分P批量提交排队(默认全选,可在卡片里取消勾选)。
     fn start_batch(&mut self) {
         let url = self.url_input.trim().to_string();
@@ -633,6 +723,15 @@ impl VideoLensApp {
             }
             _ => return,
         };
+        if pages.is_empty() {
+            return;
+        }
+        self.request_cost_confirm(url, title, bvid, pages);
+    }
+
+    /// 批量提交(确定后的执行路径;请求体与旧 start_batch 一致)。
+    fn submit_batch_pages(&mut self, url: String, title: String, bvid: String,
+                          pages: Vec<serde_json::Value>) {
         if pages.is_empty() {
             return;
         }
@@ -1133,7 +1232,8 @@ impl VideoLensApp {
             ui.add_enabled(false, egui::Button::new(submit_label)).clicked()
         };
         if submit {
-            self.start_submit();
+            let url = self.url_input.trim().to_string();
+            self.request_cost_confirm(url, String::new(), String::new(), Vec::new());
         }
         if multi {
             ui.add_space(6.0);
@@ -2593,6 +2693,90 @@ impl VideoLensApp {
         });
     }
 
+    /// AI 成本确认弹窗：显示「预计 ¥X(峰谷时段)」,确认后提交 / 取消留在解析页。
+    fn cost_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(cc) = self.cost_confirm.clone() else {
+            return;
+        };
+        let est = &cc.est;
+        let cny = est.get("cny").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let peak = est.get("peak").and_then(|v| v.as_bool()).unwrap_or(false);
+        let peak_text = est.get("peak_text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let n_blocks = est.get("n_blocks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let in_tok = est.get("tokens").and_then(|t| t.get("input")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let out_tok = est.get("tokens").and_then(|t| t.get("output")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let jobs = est.get("jobs").and_then(|v| v.as_i64()).unwrap_or(1);
+        let mut close = false;
+        let mut confirmed = false;
+        egui::Window::new("cost_confirm")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::card_color())
+                    .stroke(egui::Stroke::new(1.0, theme::border()))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("💰").size(24.0));
+                    ui.label(egui::RichText::new("确认 AI 总结成本").strong().size(16.0));
+                });
+                ui.add_space(8.0);
+                ui.label(format!(
+                    "预计花费 **¥{:.2}**（{}）",
+                    cny,
+                    peak_text
+                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "约 {} 个文本片段 · 输入约 {}k / 输出约 {}k token · {} 个任务",
+                        n_blocks,
+                        in_tok / 1000,
+                        out_tok / 1000,
+                        jobs,
+                    ))
+                    .size(12.0)
+                    .color(theme::muted()),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            if peak {
+                                "当前为高峰时段(9:00-12:00 / 14:00-18:00),价格为高峰价。"
+                            } else {
+                                "当前为空闲时段,享受半价。"
+                            },
+                        )
+                        .size(11.5)
+                        .color(theme::muted()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "确认开始") {
+                        confirmed = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.cost_confirm = None;
+            self.run_cost_submit(cc);
+        }
+        if close {
+            self.cost_confirm = None;
+        }
+    }
+
     /// 发布结果对话框：结果状态 + 链接复制 / 浏览器打开 / 关闭。
     fn publish_dialog(&mut self, ctx: &egui::Context) {
         let Some((ok, msg, url)) = self.publish_result.clone() else {
@@ -3164,6 +3348,11 @@ impl eframe::App for VideoLensApp {
         // 发布结果对话框（覆盖层）
         if self.publish_result.is_some() {
             self.publish_dialog(ui.ctx());
+        }
+
+        // AI 成本确认弹窗（覆盖层,优先级更高）
+        if self.cost_confirm.is_some() {
+            self.cost_confirm_dialog(ui.ctx());
         }
     }
 }

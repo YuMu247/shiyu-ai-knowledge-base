@@ -187,6 +187,32 @@ def resolve_video(payload: ResolveReq):
         raise HTTPException(502, f"解析失败：{e}")
 
 
+class CostEstimateReq(BaseModel):
+    durations: list[float] = []
+    api_key: str | None = None
+    base_url: str | None = None
+    api_model: str | None = None
+    vision: bool | None = None
+    vision_provider: str | None = None
+
+
+@app.post("/api/jobs/cost-estimate")
+def cost_estimate(payload: CostEstimateReq):
+    """估算一次/批量 AI 清洗的 token 费用(DeepSeek 峰谷定价,人民币)。
+
+    供前端在开始总结前显示「预计 ¥X」确认;转录后的真实字数会低估,
+    这里统一按时长估算(中文语速 4 字/秒)。
+    """
+    from . import cost_est
+    api_cfg = _api_config(payload.api_key, payload.base_url, payload.api_model,
+                          None, None, None, payload.vision, payload.vision_provider)
+    model = api_cfg.get("model") or "deepseek-v4-flash"
+    est = cost_est.estimate_jobs_cost(model, payload.durations or [], payload.vision)
+    est["peak_hours"] = "9:00-12:00 / 14:00-18:00"
+    est["note"] = "估算基于时长经验系数,实际以用量为准"
+    return {"ok": True, "est": est}
+
+
 @app.post("/api/jobs")
 def create_job(payload: NewJob):
     if not payload.url:
