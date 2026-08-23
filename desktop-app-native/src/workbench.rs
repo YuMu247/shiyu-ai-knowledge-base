@@ -1051,98 +1051,90 @@ impl State {
         let right_w_default = 412.0;
         let narrow_w = 196.0;
         let want_narrow = self.detail_open || self.detail_slide > 0.02;
+        let gap = 14.0;
 
-        // 固定三栏：左 360 | 弹性 | 右 412。窗口收窄时右列可收缩到 280，
-        // 保证中列（详情面板 overlay）仍有足够宽度；尽量保证右列可见。
-        let mut right_w = right_w_default;
-        let mut mid_w;
+        // 固定三栏：左 360 | 弹性 | 右 412。窗口收窄时右列收缩（下限 240），
+        // 保证左+中+右(+窄列)+空隙 恰好填满 body_w，右列始终可见。
         let mut narrow_on = want_narrow;
-        let mid_min = 210.0;
-        let mut gaps = if narrow_on { 40.0 } else { 30.0 };
-        loop {
-            let narrow_extra = if narrow_on { narrow_w } else { 0.0 };
-            mid_w = body_w - left_w - right_w - narrow_extra - gaps;
-            if mid_w >= mid_min || right_w <= 280.0 {
-                break;
-            }
-            right_w = (right_w - 24.0).max(280.0);
+        let mut boundaries = if narrow_on { 3 } else { 2 };
+        let mut right_w = right_w_default;
+        let mut mid_w = body_w - left_w - right_w - (if narrow_on { narrow_w } else { 0.0 }) - gap * boundaries as f32;
+        let mid_min = 200.0;
+        while mid_w < mid_min && right_w > 240.0 {
+            right_w -= 24.0;
+            mid_w = body_w - left_w - right_w - (if narrow_on { narrow_w } else { 0.0 }) - gap * boundaries as f32;
         }
-        if narrow_on && mid_w < 200.0 {
-            // 窗口太窄，放弃窄列以保证中列宽度
+        if mid_w < 160.0 {
+            // 窗口太窄：放弃窄列，优先保住右列
             narrow_on = false;
-            gaps = 30.0;
-            mid_w = body_w - left_w - right_w - gaps;
-            if mid_w < mid_min {
-                // 仍放不下：优先保住右列，中列取剩余（卡片墙会自适应收缩）
-                mid_w = mid_min;
+            boundaries = 2;
+            mid_w = body_w - left_w - right_w - gap * boundaries as f32;
+            if mid_w < 160.0 {
+                right_w = (body_w - left_w - gap * boundaries as f32 - 160.0).max(220.0);
+                mid_w = body_w - left_w - right_w - gap * boundaries as f32;
             }
         }
-        // 极窄（<~900）时右列让位给中列，避免中列被完全挤没。
-        if body_w - left_w - right_w - gaps < 150.0 {
-            right_w = (body_w - left_w - gaps - mid_min).max(240.0);
-        }
+        mid_w = mid_w.max(0.0);
+
+        use egui::{Layout, UiBuilder};
+        let sense = egui::Sense::hover();
+        let mut draw_sep = |ui: &egui::Ui, x: f32| {
+            ui.painter().line_segment(
+                [egui::pos2(x, 8.0), egui::pos2(x, avail_h - 8.0)],
+                Stroke::new(1.0, theme::border()),
+            );
+        };
 
         ui.horizontal_top(|ui| {
             // 左栏：工作流（固定宽）
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                ui.set_min_width(left_w);
-                ui.set_height(avail_h);
-                self.workflow_brand(ui, left_w);
-                egui::ScrollArea::vertical()
-                    .id_salt("wb_left")
-                    .max_height((avail_h - 124.0).max(120.0))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.workflow(ui));
-                // 底部固定：设置 / AI 设置
-                self.workflow_footer(ui, left_w);
-            });
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            let (left_rect, _) = ui.allocate_exact_size(egui::vec2(left_w, avail_h), sense);
+            let mut lu = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::top_down(egui::Align::Min)));
+            self.workflow_brand(&mut lu, left_w);
+            egui::ScrollArea::vertical()
+                .id_salt("wb_left")
+                .max_height((avail_h - 124.0).max(120.0))
+                .auto_shrink([false, false])
+                .show(&mut lu, |ui| self.workflow(ui));
+            self.workflow_footer(&mut lu, left_w);
+            drop(lu);
+            draw_sep(ui, left_rect.right() + gap * 0.5);
+            ui.add_space(gap);
+
             // 中栏：卡片墙（弹性）
-            ui.vertical(|ui| {
-                ui.set_width(mid_w);
-                ui.set_min_width(mid_w);
-                ui.set_height(avail_h);
-                egui::ScrollArea::vertical()
-                    .id_salt("wb_grid")
-                    .max_height(avail_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.cardwall(ui));
-                self.mid_rect = ui.min_rect();
-            });
+            let (mid_rect, _) = ui.allocate_exact_size(egui::vec2(mid_w, avail_h), sense);
+            self.mid_rect = mid_rect;
+            let mut mu = ui.new_child(UiBuilder::new().max_rect(mid_rect).layout(Layout::top_down(egui::Align::Min)));
+            egui::ScrollArea::vertical()
+                .id_salt("wb_grid")
+                .max_height(avail_h)
+                .auto_shrink([false, false])
+                .show(&mut mu, |ui| self.cardwall(ui));
+            drop(mu);
+            draw_sep(ui, mid_rect.right() + gap * 0.5);
+            ui.add_space(gap);
+
             // 窄列（详情打开时）
             if narrow_on {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.set_width(narrow_w);
-                    ui.set_min_width(narrow_w);
-                    ui.set_height(avail_h);
-                    egui::ScrollArea::vertical()
-                        .id_salt("wb_narrow")
-                        .max_height(avail_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.mid_narrow(ui));
-                });
+                let (nrect, _) = ui.allocate_exact_size(egui::vec2(narrow_w, avail_h), sense);
+                let mut nu = ui.new_child(UiBuilder::new().max_rect(nrect).layout(Layout::top_down(egui::Align::Min)));
+                egui::ScrollArea::vertical()
+                    .id_salt("wb_narrow")
+                    .max_height(avail_h)
+                    .auto_shrink([false, false])
+                    .show(&mut nu, |ui| self.mid_narrow(ui));
+                drop(nu);
+                draw_sep(ui, nrect.right() + gap * 0.5);
+                ui.add_space(gap);
             }
+
             // 右列：知识之树（常驻）/ AI 卡（选中后由 overlay 滑入覆盖）
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                ui.set_min_width(right_w);
-                ui.set_height(avail_h);
-                self.tree_card(ui, avail_h);
-                self.right_rect = ui.min_rect();
-            });
+            let (right_rect, _) = ui.allocate_exact_size(egui::vec2(right_w, avail_h), sense);
+            self.right_rect = right_rect;
+            let mut ru = ui.new_child(UiBuilder::new().max_rect(right_rect).layout(Layout::top_down(egui::Align::Min)));
+            self.tree_card(&mut ru, avail_h);
+            let _ = ru;
         });
     }
-
-    // ---------------- 左栏：工作流（v0.6 原型） ----------------
 
     fn workflow_brand(&mut self, ui: &mut egui::Ui, _w: f32) {
         ui.add_space(6.0);
@@ -1674,9 +1666,15 @@ impl State {
     // ---------------- 详情面板 ----------------
 
     fn detail_panel(&mut self, ctx: &egui::Context, mid_rect: egui::Rect) {
-        let inset = 10.0;
-        let w = (mid_rect.width() - inset * 2.0).max(240.0);
-        let h = (mid_rect.height() - inset * 2.0).max(240.0);
+        let inset = 10.0f32;
+        let target_w = (mid_rect.width() - inset * 2.0).max(240.0f32);
+        // 面板右缘最多到右列左缘：保证右列（知识之树/AI 卡）始终可见；
+        // 面板可压住窄列区域，但绝不超过右列。
+        let max_right = self.right_rect.left();
+        let available_w = max_right - mid_rect.left() - inset;
+        let min_w = 240.0f32.min(available_w);
+        let w = target_w.min(available_w).max(min_w);
+        let h = (mid_rect.height() - inset * 2.0).max(240.0f32);
         let target_top = mid_rect.top() + inset;
         let y = target_top - (1.0 - self.detail_slide) * h;
         let pos = egui::pos2(mid_rect.left() + inset, y);
@@ -1694,6 +1692,7 @@ impl State {
                     .show(ui, |ui| {
                         ui.set_width(w);
                         ui.set_height(h);
+                        ui.set_clip_rect(egui::Rect::from_min_size(pos, egui::vec2(w, h)));
                         self.detail_content(ui, w);
                     });
             });
@@ -1708,23 +1707,31 @@ impl State {
                 .as_ref()
                 .map(|d| d.entry.title.clone())
                 .unwrap_or_else(|| "加载中…".to_string());
-            ui.label(RichText::new(zh(&title)).size(17.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").clicked() {
-                    self.close_detail();
-                }
+            ui.horizontal_top(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(zh(&title)).size(17.0).strong().color(theme::text()))
+                        .wrap(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if ui.button("×").clicked() {
+                        self.close_detail();
+                    }
+                });
             });
         });
         if let Some(d) = &self.active {
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} · {}",
-                    if d.entry.platform.is_empty() { "视频" } else { &d.entry.platform },
-                    d.entry.id,
-                    if d.entry.date.is_empty() { "" } else { &d.entry.date }
-                ))
-                .color(theme::muted())
-                .size(11.5),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} · {} · {}",
+                        if d.entry.platform.is_empty() { "视频" } else { &d.entry.platform },
+                        d.entry.id,
+                        if d.entry.date.is_empty() { "" } else { &d.entry.date }
+                    ))
+                    .color(theme::muted())
+                    .size(11.5),
+                )
+                .wrap(),
             );
         }
         ui.separator();
@@ -1755,25 +1762,29 @@ impl State {
             return;
         };
 
-        // 分P条（仅系列）
+        // 分P条（仅系列）：压入一个限高滚动区，大量分P不把面板正文顶出视口。
         if d.entry.kind == "series" {
             if let Some(ov) = self.series.clone() {
                 if !ov.pages.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for p in &ov.pages {
-                            let current = p.note_id == d.entry.id;
-                            let label = format!(
-                                "P{} {}",
-                                p.page.as_deref().unwrap_or(""),
-                                if p.page_title.is_empty() { "" } else { &p.page_title }
-                            );
-                            if chip_button(ui, &label, current).clicked() {
-                                if p.note_id != d.entry.id && !p.note_id.is_empty() {
-                                    self.load_note(p.note_id.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("wb_pagepills")
+                        .max_height(112.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(w - 34.0);
+                            // 窄面板下逐行排布，避免横向换行溢出成竖排小异常
+                            for p in &ov.pages {
+                                let current = p.note_id == d.entry.id;
+                                let pn = p.page.as_deref().unwrap_or("").to_string();
+                                let pt: String = p.page_title.chars().take(16).collect();
+                                let label = format!("P{} {}", pn, if pt.is_empty() { "" } else { &pt });
+                                if chip_button(ui, &label, current).clicked() {
+                                    if p.note_id != d.entry.id && !p.note_id.is_empty() {
+                                        self.load_note(p.note_id.clone());
+                                    }
                                 }
                             }
-                        }
-                    });
+                        });
                     ui.add_space(6.0);
                 }
             }
@@ -1785,12 +1796,12 @@ impl State {
         ui.separator();
         ui.add_space(6.0);
 
-        // 文档流（滚动）
-        egui::ScrollArea::vertical()
+        // 文档流（滚动，填充剩余高度）
+        let doc_resp = egui::ScrollArea::vertical()
             .id_salt("wb_doc")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(w - 40.0);
+                ui.set_width(w - 34.0);
                 if d.doc.is_empty() {
                     ui.weak("暂无文档流。");
                     return;
@@ -1799,6 +1810,7 @@ impl State {
                     self.doc_block(ui, b, d.entry.duration());
                 }
             });
+        let _ = doc_resp;
     }
 
     // 占位视频预览条
@@ -1825,7 +1837,9 @@ impl State {
                 // 信息 + 进度条
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(zh(&entry.title)).size(12.5).strong());
+                    ui.add(
+                        egui::Label::new(RichText::new(zh(&entry.title)).size(12.5).strong()).wrap(),
+                    );
                     let total = entry.duration();
                     let frac = if total > 0.0 {
                         (self.seek_display / total).clamp(0.0, 1.0)
@@ -1864,10 +1878,13 @@ impl State {
         match b.block_type.as_str() {
             "heading" => {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(zh(&b.text))
-                        .font(theme::bold_font(16.5))
-                        .color(theme::text()),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(zh(&b.text))
+                            .font(theme::bold_font(16.5))
+                            .color(theme::text()),
+                    )
+                    .wrap(),
                 );
             }
             "para" => {
@@ -1898,7 +1915,10 @@ impl State {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&b.text).monospace().size(12.5).color(theme::muted()));
+                        ui.add(
+                            egui::Label::new(RichText::new(&b.text).monospace().size(12.5).color(theme::muted()))
+                                .wrap(),
+                        );
                         if let Some(t) = &b.time {
                             if time_pill(ui, t) {
                                 self.seek_target = t.sec as f32;
@@ -1907,7 +1927,10 @@ impl State {
                     });
             }
             _ => {
-                ui.label(RichText::new(zh(&b.text)).size(13.5).color(theme::text()));
+                ui.add(
+                    egui::Label::new(RichText::new(zh(&b.text)).size(13.5).color(theme::text()))
+                        .wrap(),
+                );
             }
         }
         ui.add_space(4.0);
