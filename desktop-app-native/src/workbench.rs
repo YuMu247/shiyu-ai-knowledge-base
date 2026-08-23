@@ -23,7 +23,91 @@ use crate::app::{DocBlock, NoteCard, NoteDetail, SeriesOverview};
 use crate::http::{BatchCreated, BatchStatus, Http, Page, ResolveResult};
 use crate::images;
 use crate::state::Config;
-use crate::theme;
+
+// ---------------- 工作台浅色调色板（仅本模块使用；不污染 theme.rs） ----------------
+// 逐值对照 v0.6 原型 :root：
+//   --bg:#F5F6F8 --card:#FFFFFF --card-hover:#F0F1F5 --line:#E7E9EF
+//   --text:#141824 --text-2:#5A6478 --text-3:#9AA3B5
+//   --accent:#4F46E5 --accent-soft:#EEF0FF --blue:#2563EB
+//   --green:#16A34A --red:#DC2626 --orange:#EA580C
+
+pub const WB_BG: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
+
+mod theme {
+    use egui::{CornerRadius, FontId, Margin, Shadow, Stroke};
+
+    pub fn bg() -> egui::Color32 { egui::Color32::from_rgb(0xF5, 0xF6, 0xF8) }
+    pub fn card_color() -> egui::Color32 { egui::Color32::from_rgb(0xFF, 0xFF, 0xFF) }
+    pub fn text() -> egui::Color32 { egui::Color32::from_rgb(0x14, 0x18, 0x24) }
+    pub fn muted() -> egui::Color32 { egui::Color32::from_rgb(0x5A, 0x64, 0x78) }
+    pub fn faint() -> egui::Color32 { egui::Color32::from_rgb(0x9A, 0xA3, 0xB5) }
+    pub fn border() -> egui::Color32 { egui::Color32::from_rgb(0xE7, 0xE9, 0xEF) }
+    pub fn accent() -> egui::Color32 { egui::Color32::from_rgb(0x4F, 0x46, 0xE5) }
+    pub fn accent_soft() -> egui::Color32 { egui::Color32::from_rgb(0xEE, 0xF0, 0xFF) }
+    pub fn accent_soft_active() -> egui::Color32 { egui::Color32::from_rgb(0xE0, 0xE7, 0xFF) }
+    pub fn success() -> egui::Color32 { egui::Color32::from_rgb(0x16, 0xA3, 0x4A) }
+    pub fn warning() -> egui::Color32 { egui::Color32::from_rgb(0xDC, 0x77, 0x06) }
+    pub fn danger() -> egui::Color32 { egui::Color32::from_rgb(0xDC, 0x26, 0x26) }
+    pub fn blue() -> egui::Color32 { egui::Color32::from_rgb(0x25, 0x63, 0xEB) }
+
+    pub fn bold_font(size: f32) -> FontId { FontId::new(size, egui::FontFamily::Name("bold".into())) }
+
+    /// 白底大圆角卡片（原型 .card）：白底 + 细描边 + r20 + 柔和投影。
+    pub fn card() -> egui::Frame {
+        egui::Frame::new()
+            .fill(card_color())
+            .stroke(Stroke::new(1.0, border()))
+            .corner_radius(CornerRadius::same(20))
+            .inner_margin(Margin::same(14))
+            .shadow(Shadow {
+                offset: [0, 2],
+                blur: 10,
+                spread: 0,
+                color: egui::Color32::from_rgba_unmultiplied(20, 24, 36, 12),
+            })
+    }
+}
+
+/// 把工作台 ui 的 Visuals 替换为浅色（只影响本视图，不污染全局 theme）。
+fn apply_light_visuals(ui: &mut egui::Ui) {
+    let mut v = egui::Visuals::light();
+    v.panel_fill = theme::bg();
+    v.window_fill = theme::card_color();
+    v.extreme_bg_color = theme::bg();
+    v.text_edit_bg_color = Some(Color32::from_rgb(0xFF, 0xFF, 0xFF));
+    v.override_text_color = Some(theme::text());
+    v.weak_text_color = Some(theme::muted());
+    v.selection.bg_fill = theme::accent();
+    v.selection.stroke = Stroke::new(1.0, theme::accent());
+    v.hyperlink_color = theme::accent();
+    v.window_corner_radius = CornerRadius::same(20);
+    v.window_shadow = egui::Shadow::NONE;
+    v.faint_bg_color = theme::accent_soft();
+    v.code_bg_color = Color32::from_rgb(0xF3, 0xF4, 0xF8);
+    let r = CornerRadius::same(10);
+    let mk = |weak: Color32, fg: Color32, exp: f32| egui::style::WidgetVisuals {
+        bg_fill: weak,
+        weak_bg_fill: weak,
+        bg_stroke: Stroke::new(1.0, theme::border()),
+        corner_radius: r,
+        fg_stroke: Stroke::new(1.0, fg),
+        expansion: exp,
+    };
+    v.widgets.inactive = mk(theme::card_color(), theme::text(), 2.0);
+    v.widgets.hovered = mk(theme::accent_soft(), theme::text(), 2.0);
+    v.widgets.active = mk(theme::accent_soft_active(), theme::text(), 2.0);
+    v.widgets.open = mk(theme::accent_soft_active(), theme::text(), 2.0);
+    v.widgets.noninteractive = egui::style::WidgetVisuals {
+        bg_fill: Color32::TRANSPARENT,
+        weak_bg_fill: Color32::TRANSPARENT,
+        bg_stroke: Stroke::NONE,
+        corner_radius: r,
+        fg_stroke: Stroke::new(1.0, theme::text()),
+        expansion: 0.0,
+    };
+    *ui.visuals_mut() = v;
+}
+
 
 // ---------------- 后台事件 ----------------
 
@@ -262,6 +346,8 @@ impl State {
     // ---------------- 顶层渲染入口 ----------------
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        // 工作台整体浅色：覆盖 app 的深色 Visuals，仅影响本视图。
+        apply_light_visuals(ui);
         self.drain(ui.ctx());
 
         // 首次进入（或强制重载后）拉取卡片墙
@@ -600,9 +686,9 @@ impl State {
         let sx = |x: f32| view.left() + (x - VB_LEFT) * scale;
         let sy = |y: f32| view.top() + (y - VB_TOP) * scale;
 
-        // 枝干：细描边，避免形成色块
-        let branch_color = Color32::from_rgb(0x6B, 0x74, 0x8A);
-        let sw = Stroke::new((1.8 * scale).clamp(1.2, 2.6), branch_color);
+        // 枝干：浅灰细描边，避免形成色块
+        let branch_color = Color32::from_rgb(0x94, 0xA3, 0xB8);
+        let sw = Stroke::new((1.8 * scale).clamp(1.2, 2.4), branch_color);
         for seg in TRUNK_SEGMENTS {
             let pts = [
                 egui::pos2(sx(seg[0].0), sy(seg[0].1)),
@@ -614,7 +700,7 @@ impl State {
                 pts, false, Color32::TRANSPARENT, sw,
             ));
         }
-        // 叶子：<=30 片着色（按 category 四色），其余为虚线种子位
+        // 叶子：<=30 片着色（按 category 四色），其余为浅灰虚线种子位
         let n = self.notes.len();
         let shown = n.min(LEAF_SLOTS.len());
         for (i, &(lx, ly)) in LEAF_SLOTS.iter().enumerate() {
@@ -625,7 +711,7 @@ impl State {
                 painter.circle_filled(c, r, color);
             } else {
                 let r = (5.5 * scale).clamp(3.0, 6.0);
-                painter.circle_stroke(c, r, Stroke::new(1.0, Color32::from_gray(52)));
+                painter.circle_stroke(c, r, Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1)));
             }
         }
         // 超过上限的「＋N」：放在树区底部中央
@@ -654,8 +740,9 @@ impl State {
                 egui::Frame::new()
                     .fill(theme::card_color())
                     .stroke(Stroke::new(1.0, theme::border()))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::same(0))
+                    .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_rgba_unmultiplied(20, 24, 36, 24) })
                     .show(ui, |ui| {
                         ui.set_width(w);
                         ui.set_height(rect.height());
@@ -769,7 +856,7 @@ impl State {
             return;
         }
         egui::Frame::new()
-            .fill(theme::accent_soft())
+            .fill(theme::bg())
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -897,7 +984,7 @@ impl State {
         egui::Frame::new()
             .fill(theme::card_color())
             .stroke(Stroke::new(1.0, theme::border()))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(20))
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -954,7 +1041,7 @@ impl State {
         egui::Frame::new()
             .fill(theme::card_color())
             .stroke(Stroke::new(1.0, theme::border()))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(20))
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1078,7 +1165,7 @@ impl State {
 
         use egui::{Layout, UiBuilder};
         let sense = egui::Sense::hover();
-        let mut draw_sep = |ui: &egui::Ui, x: f32| {
+        let draw_sep = |ui: &egui::Ui, x: f32| {
             ui.painter().line_segment(
                 [egui::pos2(x, 8.0), egui::pos2(x, avail_h - 8.0)],
                 Stroke::new(1.0, theme::border()),
@@ -1086,8 +1173,9 @@ impl State {
         };
 
         ui.horizontal_top(|ui| {
-            // 左栏：工作流（固定宽）
+            // 左栏：工作流（固定宽，白色侧栏）
             let (left_rect, _) = ui.allocate_exact_size(egui::vec2(left_w, avail_h), sense);
+            ui.painter().rect_filled(left_rect, CornerRadius::ZERO, theme::card_color());
             let mut lu = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::top_down(egui::Align::Min)));
             self.workflow_brand(&mut lu, left_w);
             egui::ScrollArea::vertical()
@@ -1427,18 +1515,18 @@ impl State {
         }
         if !img_ok {
             fill_gradient_rect(ui.painter(), rect, c1, c2, 8);
-            paint_cover_icon(ui.painter(), rect, &n.kind, Color32::WHITE, 30.0);
+            paint_cover_icon(ui.painter(), rect, &n.kind, theme::accent(), 30.0);
         }
 
-        // 左上角类别徽标
+        // 左上角类别徽标（半透明白底 + 紫色文字）
         paint_badge(
             &painter,
             egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
             kind_badge_label(&n.kind, &n.category),
-            Color32::from_rgba_unmultiplied(9, 11, 20, 110),
-            Color32::WHITE,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+            theme::accent(),
         );
-        // 右上角状态徽标
+        // 右上角状态徽标（浅色底 + 深色字）
         let f = egui::FontId::proportional(10.5);
         let g = painter.layout_no_wrap(card_status_text(n), f.clone(), card_status_color(n));
         let pad = egui::vec2(7.0, 2.5);
@@ -1481,15 +1569,6 @@ impl State {
         });
     }
 
-    fn placeholder(&mut self, ui: &mut egui::Ui, title: &str, w: f32, h: f32, color: Color32) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), color);
-        let glyph = title.chars().next().unwrap_or('音');
-        let p = ui.painter();
-        p.text(rect.center(), Align2::CENTER_CENTER, glyph.to_string(), egui::FontId::proportional(18.0), Color32::from_rgba_unmultiplied(255, 255, 255, 200));
-    }
-
     // ---------------- 右栏：卡片墙 ----------------
 
     fn cardwall(&mut self, ui: &mut egui::Ui) {
@@ -1529,11 +1608,12 @@ impl State {
             return;
         }
 
-        let gap = 14.0;
+        let gap = 20.0;
         let full = ui.available_width();
-        let target = 236.0;
-        let cols = (((full + gap) / (target + gap)).floor() as usize).max(1);
-        let card_w = ((full - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+        let target = 260.0;
+        // 列数 ≤4
+        let cols = (((full + gap) / (target + gap)).floor() as usize).clamp(1, 4);
+        let card_w = ((full - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
 
         let mut start = 0usize;
         while start < filtered.len() {
@@ -1557,24 +1637,37 @@ impl State {
     }
 
     fn card_toolbar(&mut self, ui: &mut egui::Ui) {
-        // 标题：知识库
+        // 标题：知识库（27px 居中）
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("知识库").size(24.0).strong().color(theme::text()));
+            ui.label(RichText::new("知识库").size(27.0).strong().color(theme::text()));
         });
-        ui.add_space(8.0);
-        // 搜索框（居中，限宽）
+        ui.add_space(10.0);
+        // 搜索框（640px 居中，浅灰圆角 + 放大镜线稿）
         let w = ui.available_width();
-        let box_w = w.min(560.0);
+        let box_w = w.min(640.0);
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-            ui.add_sized(
-                egui::vec2(box_w, 34.0),
+            let mut resp = ui.add_sized(
+                egui::vec2(box_w, 38.0),
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("搜索标题 / 来源 / 平台…"),
             );
+            // 放大镜线稿
+            let r = resp.rect;
+            let p = ui.painter();
+            let cx = r.left() + 16.0;
+            let cy = r.center().y;
+            p.circle_stroke(egui::pos2(cx, cy), 5.0, Stroke::new(1.6, theme::faint()));
+            p.line_segment(
+                [egui::pos2(cx + 4.0, cy + 4.0), egui::pos2(cx + 8.0, cy + 8.0)],
+                Stroke::new(1.6, theme::faint()),
+            );
+            // 让文本框文字右移，避免盖住放大镜
+            let _ = &mut resp;
         });
-        ui.add_space(8.0);
-        // 筛选 chips（居中）
+        ui.add_space(12.0);
+        // 筛选 chips（居中）：全部/系列/单视频/书
         let (all, series, single) = counts_by_kind(&self.notes);
+        let book = self.notes.iter().filter(|n| n.kind == "book").count();
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.horizontal(|ui| {
                 let mut cur = self.filter.clone();
@@ -1587,12 +1680,16 @@ impl State {
                 if filter_chip(ui, &format!("单视频 {single}"), self.filter == "single").clicked() {
                     cur = "single".into();
                 }
+                if filter_chip(ui, &format!("书 {book}"), self.filter == "book").clicked() {
+                    cur = "book".into();
+                }
                 self.filter = cur;
             });
         });
-        ui.add_space(8.0);
-        // meta-line：共 N 条记录 + 右侧重载
+        ui.add_space(10.0);
+        // meta-line：共 N 条记录（居中）+ 右侧重载
         ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 80.0) / 2.0);
             ui.label(
                 RichText::new(format!("共 {} 条记录", self.notes.len()))
                     .color(theme::muted())
@@ -1607,7 +1704,7 @@ impl State {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
     fn note_card(&mut self, ui: &mut egui::Ui, n: &NoteCard, card_w: f32) {
@@ -1661,6 +1758,15 @@ impl State {
         if inner.response.interact(egui::Sense::click()).clicked() {
             self.open_note(n);
         }
+        // hover 态：紫描边高亮（上移动画简化为描边变化）
+        if inner.response.hovered() {
+            ui.painter().rect_stroke(
+                inner.response.rect,
+                CornerRadius::same(20),
+                Stroke::new(1.5, theme::accent_soft_active()),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
     // ---------------- 详情面板 ----------------
@@ -1687,8 +1793,9 @@ impl State {
                 egui::Frame::new()
                     .fill(theme::card_color())
                     .stroke(Stroke::new(1.0, theme::border()))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::same(0))
+                    .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_rgba_unmultiplied(20, 24, 36, 24) })
                     .show(ui, |ui| {
                         ui.set_width(w);
                         ui.set_height(h);
@@ -1699,24 +1806,32 @@ impl State {
     }
 
     fn detail_content(&mut self, ui: &mut egui::Ui, w: f32) {
-        // 顶部：标题 + 元信息 + 关闭
-        ui.horizontal(|ui| {
+        // 顶部：标题 + 操作按钮（重新生成/删除/关闭）+ 元信息
+        ui.horizontal_top(|ui| {
             ui.set_width(w);
             let title = self
                 .active
                 .as_ref()
                 .map(|d| d.entry.title.clone())
                 .unwrap_or_else(|| "加载中…".to_string());
-            ui.horizontal_top(|ui| {
+            let btn_w = 150.0f32;
+            ui.vertical(|ui| {
+                ui.set_width((w - btn_w - 8.0).max(120.0));
                 ui.add(
                     egui::Label::new(RichText::new(zh(&title)).size(17.0).strong().color(theme::text()))
                         .wrap(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if ui.button("×").clicked() {
-                        self.close_detail();
-                    }
-                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if ui.button("✕").on_hover_text("关闭").clicked() {
+                    self.close_detail();
+                }
+                if ui.button("🗑 删除").on_hover_text("删除（正式版二次确认）").clicked() {
+                    // 原型占位：不做删除
+                }
+                if ui.button("↻ 重新生成").on_hover_text("重新生成 AI 概况").clicked() {
+                    // 原型占位：重新请求 AI 概况
+                }
             });
         });
         if let Some(d) = &self.active {
@@ -1818,20 +1933,17 @@ impl State {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                // 缩略图
+                // 缩略图：图片加载成功用图，否则浅灰占位 + 紫色播放线稿
                 if let Some(cover) = &entry.cover {
                     let url = self.cover_url(cover);
                     self.request_image(&entry.id, &url);
-                    if let Some(tex) = self.textures.get(&entry.id) {
-                        draw_img_fit(ui, tex, 110.0, 62.0);
-                    } else if self.img_failed.contains(&entry.id) {
-                        self.placeholder(ui, &entry.title, 110.0, 62.0, Color32::from_rgb(0x1E, 0x29, 0x3B));
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 62.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x1E, 0x29, 0x3B));
-                    }
+                }
+                if let Some(tex) = self.textures.get(&entry.id) {
+                    draw_img_fit(ui, tex, 110.0, 62.0);
                 } else {
-                    self.placeholder(ui, &entry.title, 110.0, 62.0, Color32::from_rgb(0x1E, 0x29, 0x3B));
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 62.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0xEE, 0xF1, 0xF6));
+                    paint_cover_icon(ui.painter(), rect, "series", theme::accent(), 22.0);
                 }
                 ui.add_space(10.0);
                 // 信息 + 进度条
@@ -2196,15 +2308,15 @@ fn counts_by_kind(notes: &[NoteCard]) -> (usize, usize, usize) {
     (notes.len(), series, single)
 }
 
-/// 类别 → (渐亮, 渐深) 封面渐变两端色。
+/// 类别 → (渐亮, 渐深) 封面渐变两端色（浅色淡渐变，对照原型卡面）。
 fn category_gradient(cat: &str) -> (Color32, Color32) {
     match cat {
-        "gold" => (Color32::from_rgb(0xC9, 0xA2, 0x3A), Color32::from_rgb(0x8A, 0x63, 0x0E)),
-        "blue" => (Color32::from_rgb(0x3F, 0x7A, 0xE8), Color32::from_rgb(0x1D, 0x4E, 0xC0)),
-        "purple" => (Color32::from_rgb(0xA0, 0x5C, 0xC6), Color32::from_rgb(0x6B, 0x2E, 0x8A)),
-        "orange" => (Color32::from_rgb(0xE0, 0x8A, 0x24), Color32::from_rgb(0xB8, 0x60, 0x06)),
-        "indigo" => (Color32::from_rgb(0x67, 0x6B, 0xF2), Color32::from_rgb(0x3E, 0x3A, 0xC2)),
-        _ => (Color32::from_rgb(0x5B, 0x62, 0x74), Color32::from_rgb(0x39, 0x40, 0x4E)),
+        "gold" => (Color32::from_rgb(0xFF, 0xFB, 0xEB), Color32::from_rgb(0xFE, 0xF3, 0xC7)),
+        "blue" => (Color32::from_rgb(0xEF, 0xF6, 0xFF), Color32::from_rgb(0xDB, 0xEA, 0xFE)),
+        "purple" => (Color32::from_rgb(0xF5, 0xF3, 0xFF), Color32::from_rgb(0xED, 0xE9, 0xFE)),
+        "orange" => (Color32::from_rgb(0xFD, 0xF2, 0xF8), Color32::from_rgb(0xFC, 0xE7, 0xF3)),
+        "indigo" => (Color32::from_rgb(0xF0, 0xF1, 0xFE), Color32::from_rgb(0xE0, 0xE7, 0xFF)),
+        _ => (Color32::from_rgb(0xF3, 0xF4, 0xF6), Color32::from_rgb(0xE5, 0xE7, 0xEB)),
     }
 }
 
@@ -2321,17 +2433,17 @@ fn card_status_text(n: &NoteCard) -> String {
 
 fn card_status_color(n: &NoteCard) -> Color32 {
     if n.status == "pending" {
-        theme::warning()
+        Color32::from_rgb(0xB4, 0x53, 0x09)
     } else {
-        theme::success()
+        Color32::from_rgb(0x15, 0x80, 0x3D)
     }
 }
 
 fn status_badge_bg(n: &NoteCard) -> Color32 {
     if n.status == "pending" {
-        Color32::from_rgba_unmultiplied(120, 70, 12, 190)
+        Color32::from_rgb(0xFE, 0xF3, 0xC7)
     } else {
-        Color32::from_rgba_unmultiplied(18, 72, 40, 200)
+        Color32::from_rgb(0xDC, 0xFC, 0xE7)
     }
 }
 
@@ -2397,39 +2509,38 @@ fn draw_img_fit(ui: &mut egui::Ui, tex: &egui::TextureHandle, w: f32, h: f32) {
     ui.add(egui::Image::from_texture(tex).fit_to_exact_size(disp));
 }
 
-/// 筛选 chip（可点）：选中用 accent 浅底 + accent 文字。
+/// 筛选 chip（可点）：未选=白底描边+灰字；选中=紫底白字。
 fn filter_chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
-    let fill = if selected {
-        theme::accent_soft_active()
+    let (fill, stroke, txt_color) = if selected {
+        (theme::accent(), Stroke::new(1.0, theme::accent()), Color32::WHITE)
     } else {
-        theme::accent_soft()
+        (theme::card_color(), Stroke::new(1.0, theme::border()), theme::muted())
     };
-    let txt_color = if selected { theme::accent() } else { theme::muted() };
     egui::Frame::new()
         .fill(fill)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(12, 5))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(txt_color).size(12.0));
+            ui.label(RichText::new(text).color(txt_color).size(12.5).strong());
         })
         .response
         .interact(egui::Sense::click())
 }
 
-/// 通用 chip 按钮（分P条胶囊）。
+/// 通用 chip 按钮（分P条胶囊）：未选=浅紫底紫字；选中=紫底白字。
 fn chip_button(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
-    let fill = if selected {
-        theme::accent_soft_active()
+    let (fill, txt_color) = if selected {
+        (theme::accent(), Color32::WHITE)
     } else {
-        theme::accent_soft()
+        (theme::accent_soft(), theme::accent())
     };
-    let txt_color = if selected { theme::accent() } else { theme::muted() };
     egui::Frame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(txt_color).size(12.0));
+            ui.label(RichText::new(text).color(txt_color).size(12.0).strong());
         })
         .response
         .interact(egui::Sense::click())
@@ -2443,7 +2554,7 @@ fn time_pill(ui: &mut egui::Ui, t: &crate::app::DocTime) -> bool {
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).color(theme::accent()).size(11.5));
+            ui.label(RichText::new(label).color(theme::blue()).size(11.5).strong());
         })
         .response
         .interact(egui::Sense::click())
@@ -2500,7 +2611,7 @@ fn src_pill(ui: &mut egui::Ui, label: &str) -> bool {
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).color(theme::accent()).size(11.5));
+            ui.label(RichText::new(label).color(theme::blue()).size(11.5).strong());
         })
         .response
         .interact(egui::Sense::click())

@@ -403,7 +403,7 @@ impl VideoLensApp {
             backend,
             wb: crate::workbench::State::new(http.clone()),
             http,
-            view: View::Parse,
+            view: View::Workbench,
             url_input: String::new(),
             stage: ParseStage::Idle,
             backend_status,
@@ -3527,7 +3527,8 @@ impl eframe::App for VideoLensApp {
             )
             .show(ui, |ui| self.title_bar(ui));
 
-        if self.nav_open {
+        // 工作台满窗视图：不渲染全局左侧导航。
+        if self.nav_open && self.view != View::Workbench {
             egui::Panel::left("nav_drawer")
                 .exact_size(196.0)
                 .resizable(false)
@@ -3539,8 +3540,16 @@ impl eframe::App for VideoLensApp {
                 .show(ui, |ui| self.nav_drawer(ui));
         }
 
+        let frame = if self.view == View::Workbench {
+            // 工作台自绘浅色底，去掉 central_frame 内边距，占满整个窗口。
+            egui::Frame::new()
+                .fill(crate::workbench::WB_BG)
+                .inner_margin(egui::Margin::ZERO)
+        } else {
+            theme::central_frame()
+        };
         egui::CentralPanel::default()
-            .frame(theme::central_frame())
+            .frame(frame)
             .show(ui, |ui| self.main_panel(ui));
 
         // 命令面板覆盖层（Ctrl+K）
