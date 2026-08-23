@@ -1202,6 +1202,10 @@ impl VideoLensApp {
     /// 工作台（v0.6）视图：委托给自包含的 workbench 模块。
     fn workbench_view(&mut self, ui: &mut egui::Ui) {
         self.wb.show(ui);
+        // 左栏「设置 / AI 设置」按钮 → 切到设置视图
+        if self.wb.take_open_settings() {
+            self.view = View::Settings;
+        }
     }
 
     fn parse_view(&mut self, ui: &mut egui::Ui) {
