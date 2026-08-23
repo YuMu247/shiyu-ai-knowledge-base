@@ -1,16 +1,17 @@
-//! 工作台（v0.6）：独立视图 —— 卡片墙 + 详情面板（文档流）+ 左栏精简工作流。
+//! 工作台（v0.6）：独立视图 —— 两栏布局（左栏工作流 | 中栏卡片墙/详情），无右列、无知识之树。
 //!
-//! 本模块自成一体，不依赖 / 不修改现有视图逻辑。接入点仅在 app.rs：
-//! `View::Workbench` 变体、侧栏导航项「工作台」、`main_panel` 一个分支调
-//! `self.workbench_view(ui)`、`wb: workbench::State` 字段并在 `new()` 初始化。
-//! 以及 main.rs 的 `mod workbench;`。
+//! - 左栏：品牌 + URL/解析/分P 工作流 + 设置/AI设置入口（底部）。
+//! - 中栏：顶部工具栏（知识库标题/搜索/动作/筛选）+ 卡片墙（自适应 ≤4 列）。
+//! - 详情面板：占满中栏，内含 tabs（总览/思维导图/全文）。
+//! - AI 助手：选中笔记（详情打开）时从右侧滑入的独立浮层（宽 ~380、可 ✕ 关闭），
+//!   与详情面板可同屏（浮层盖右缘、面板内容在左）。
+//! - 设置 / AI 设置 → app.rs 弹窗；删除/导出/发布 → 通过 WbAction 交由 app.rs 执行。
 //!
 //! 说明 / 已知简化：
-//! - 详情面板顶部滑下用 egui::Area + 自绘插值（简化实现，无缓动曲线）。
 //! - 视频预览条为占位：封面缩略图 + 进度条 + 时间文本，点击文档流 [来源 mm:ss]
-//!   胶囊会按 sec/总时长 百分比动画定位。不含真实播放器（方向二，本阶段不做）。
+//!   胶囊会按 sec/总时长 百分比动画定位。不含真实播放器（本阶段不做）。
 //! - 图片走后台线程 + 本模块自带纹理表（不占用 app.rs 的 textures 机制）。
-//! - 分P批量提交 payload 与 app.rs `submit_batch_pages` 一致（已核对后端结构）。
+//! - 分P批量提交 payload 与后端 /api/jobs/batch 结构一致（已核对）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -47,6 +48,7 @@ mod theme {
     pub fn accent_soft() -> egui::Color32 { egui::Color32::from_rgb(0xEE, 0xF0, 0xFF) }
     pub fn accent_soft_active() -> egui::Color32 { egui::Color32::from_rgb(0xE0, 0xE7, 0xFF) }
     pub fn success() -> egui::Color32 { egui::Color32::from_rgb(0x16, 0xA3, 0x4A) }
+    #[allow(dead_code)]
     pub fn warning() -> egui::Color32 { egui::Color32::from_rgb(0xDC, 0x77, 0x06) }
     pub fn danger() -> egui::Color32 { egui::Color32::from_rgb(0xDC, 0x26, 0x26) }
     pub fn blue() -> egui::Color32 { egui::Color32::from_rgb(0x25, 0x63, 0xEB) }
@@ -127,7 +129,7 @@ enum WbEvent {
     CostEstimated(WbCostConfirm, serde_json::Value),
 }
 
-// ---------------- M3：AI 助手 / 知识之树 / 窄列 类型 ----------------
+// ---------------- AI 助手（浮层）类型 ----------------
 
 /// 一条对话消息。
 #[derive(Clone)]
@@ -156,46 +158,6 @@ struct ReaderSection {
     heading: String,
     blocks: Vec<crate::app::DocBlock>,
 }
-
-/// 枯树枝干：每条为 4 个控制点（viewbox 坐标）。
-const TRUNK_SEGMENTS: &[[(f32, f32); 4]] = &[
-    // 主树干
-    [(150.0, 14.0), (146.0, 60.0), (150.0, 120.0), (150.0, 470.0)],
-    // 上部两支
-    [(150.0, 70.0), (128.0, 88.0), (108.0, 102.0), (88.0, 112.0)],
-    [(150.0, 84.0), (172.0, 100.0), (190.0, 110.0), (206.0, 118.0)],
-    // 上部子支
-    [(88.0, 112.0), (80.0, 122.0), (68.0, 130.0), (56.0, 136.0)],
-    [(206.0, 118.0), (216.0, 126.0), (226.0, 132.0), (236.0, 138.0)],
-    // 中部两支
-    [(150.0, 160.0), (132.0, 176.0), (112.0, 188.0), (94.0, 196.0)],
-    [(150.0, 172.0), (170.0, 186.0), (188.0, 196.0), (202.0, 204.0)],
-    // 中部子支
-    [(94.0, 196.0), (86.0, 206.0), (76.0, 214.0), (64.0, 220.0)],
-    [(202.0, 204.0), (212.0, 212.0), (222.0, 218.0), (232.0, 224.0)],
-    // 下部两支
-    [(150.0, 250.0), (134.0, 264.0), (116.0, 274.0), (98.0, 282.0)],
-    [(150.0, 258.0), (168.0, 272.0), (184.0, 282.0), (198.0, 288.0)],
-    // 下部子支
-    [(98.0, 282.0), (90.0, 292.0), (80.0, 300.0), (68.0, 306.0)],
-    [(198.0, 288.0), (208.0, 296.0), (218.0, 302.0), (228.0, 308.0)],
-    // 底部两支
-    [(150.0, 330.0), (138.0, 342.0), (124.0, 350.0), (110.0, 356.0)],
-    [(150.0, 336.0), (164.0, 348.0), (178.0, 356.0), (192.0, 360.0)],
-    // 底部子支
-    [(110.0, 356.0), (102.0, 366.0), (92.0, 372.0), (82.0, 378.0)],
-    [(192.0, 360.0), (202.0, 368.0), (212.0, 374.0), (222.0, 380.0)],
-];
-
-/// 叶子位置（viewbox 坐标）。
-const LEAF_SLOTS: &[(f32, f32)] = &[
-    (150.0, 96.0), (120.0, 140.0), (185.0, 150.0), (95.0, 196.0), (200.0, 208.0),
-    (150.0, 236.0), (75.0, 250.0), (220.0, 262.0), (130.0, 286.0), (180.0, 300.0),
-    (60.0, 306.0), (250.0, 306.0), (105.0, 330.0), (210.0, 334.0), (150.0, 352.0),
-    (80.0, 356.0), (235.0, 360.0), (170.0, 378.0), (120.0, 384.0), (200.0, 392.0),
-    (60.0, 396.0), (254.0, 398.0), (140.0, 404.0), (185.0, 410.0), (105.0, 412.0),
-    (228.0, 414.0), (160.0, 420.0), (95.0, 420.0), (205.0, 422.0), (132.0, 426.0),
-];
 
 // ---------------- 本地任务条（左栏工作流轮询用） ----------------
 
@@ -265,8 +227,10 @@ pub struct State {
     detail_open: bool,
     detail_slide: f32,
 
-    // 右列 AI 助手卡滑入滑出动画（0..1；0=树常驻，1=AI 卡完全滑入）
+    // 右列 AI 助手卡滑入滑出动画（0..1；1=AI 卡完全滑入）。
     ai_slide: f32,
+    // AI 助手浮层是否展开（详情打开时默认 true；用户可 ✕ 关闭，此时详情独占中栏）。
+    ai_panel_open: bool,
     // AI 对话
     ai_input: String,
     ai_log: Vec<AiMsg>,
@@ -348,6 +312,7 @@ impl State {
             detail_open: false,
             detail_slide: 0.0,
             ai_slide: 0.0,
+            ai_panel_open: true,
             ai_input: String::new(),
             ai_log: Vec::new(),
             ai_asking: false,
@@ -442,6 +407,15 @@ impl State {
             }
         }
 
+        // 调试：SHIYU_OPEN_NOTE=1 → 立即打开第一条笔记（截图验证用）。
+        if std::env::var("SHIYU_OPEN_NOTE").as_deref() == Ok("1")
+            && self.notes_loaded && !self.notes.is_empty()
+            && self.active.is_none() && self.active_id.is_none()
+        {
+            let card = self.notes[0].clone();
+            self.open_note(&card);
+        }
+
         // 动画 / 加载中持续重绘（若非 busy，以下动画收敛后自会停止调度，空闲帧零重绘）。
         if self.notes_loading || self.active_loading || self.wf_resolving || self.wf_submitting || self.ai_asking {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
@@ -468,8 +442,8 @@ impl State {
                 self.seek_display = 0.0;
             }
         }
-        // AI 助手卡滑入滑出（0..1）
-        let ai_target = if self.detail_open { 1.0 } else { 0.0 };
+        // AI 助手浮层滑入滑出（0..1）：详情打开且浮层展开时显示。
+        let ai_target = if self.detail_open && self.ai_panel_open { 1.0 } else { 0.0 };
         let adiff = ai_target - self.ai_slide;
         if adiff.abs() > 0.004 {
             self.ai_slide += adiff * 0.28;
@@ -491,7 +465,7 @@ impl State {
 
         self.split(ui);
 
-        // 右列 AI 助手卡 overlay（从右滑入，覆盖知识之树）
+        // AI 助手卡 overlay（从右滑入，覆盖在中栏右部；与详情面板可同屏）
         if self.ai_slide > 0.01 {
             self.ai_card_overlay(ui.ctx(), self.right_rect);
         }
@@ -819,6 +793,7 @@ impl State {
 
     fn open_note(&mut self, card: &NoteCard) {
         self.detail_open = true;
+        self.ai_panel_open = true; // 每次打开详情默认展开 AI 助手浮层
         self.load_note(card.id.clone());
         if card.kind == "series" {
             if let Some(s) = &card.series {
@@ -845,108 +820,13 @@ impl State {
         self.ai_input.clear();
         self.ai_asking = false;
         self.ai_overview_open = true;
+        self.ai_panel_open = true; // 切到新笔记默认重新展开 AI 助手浮层
         self.detail_tab = 0;
         self.mid_mm_selected = None;
         self.mid_reader_open_idx.clear();
     }
 
-    // ---------------- 右列：知识之树（常驻，未选中笔记） ----------------
-
-    fn tree_card(&mut self, ui: &mut egui::Ui, h: f32) {
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("知识之树").strong().size(15.0));
-            });
-            ui.label(RichText::new("每片叶子 = 一个知识点").color(theme::muted()).size(12.0));
-            ui.add_space(4.0);
-            // 画树区域：给下方计数 + 图例预留空间，保证不被截断
-            let reserve = 150.0;
-            let draw_h = (h - reserve).max(140.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), draw_h), egui::Sense::hover());
-            self.paint_tree(ui.painter(), rect);
-            ui.add_space(6.0);
-            // 计数（原型 .tree-cap）
-            let n = self.notes.len();
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("已生长").color(theme::muted()).size(12.0));
-                    ui.label(RichText::new(format!("{n}")).strong().size(13.5).color(theme::accent()));
-                    ui.label(RichText::new("/ 上限 30 片").color(theme::muted()).size(12.0));
-                    if n > 30 {
-                        ui.label(RichText::new(format!("+{}", n - 30)).size(12.5).strong().color(theme::warning()));
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            // 四色图例
-            ui.horizontal_wrapped(|ui| {
-                for (color, label) in [(leaf_gold(), "历史"), (leaf_blue(), "AI"), (leaf_purple(), "营销"), (leaf_orange(), "书")] {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.0, color);
-                        ui.label(RichText::new(label).size(12.0).color(theme::muted()));
-                    });
-                }
-            });
-        });
-    }
-
-    /// 用 painter 画枯树：枝干（cubic）+ 叶/种子圆点。整体居中、按卡内区域缩放，不越界。
-    fn paint_tree(&self, painter: &egui::Painter, rect: egui::Rect) {
-        const VB_LEFT: f32 = 40.0;
-        const VB_TOP: f32 = 8.0;
-        const VB_W: f32 = 230.0;
-        const VB_H: f32 = 480.0;
-        // 留白：上下左右各让出一点，避免贴边
-        let pad = egui::vec2(rect.width() * 0.04, rect.height() * 0.04);
-        let inner = rect.shrink2(pad);
-        let scale = (inner.width() / VB_W).min(inner.height() / VB_H);
-        let view = egui::Rect::from_center_size(inner.center(), egui::vec2(VB_W * scale, VB_H * scale));
-        let sx = |x: f32| view.left() + (x - VB_LEFT) * scale;
-        let sy = |y: f32| view.top() + (y - VB_TOP) * scale;
-
-        // 枝干：浅灰细描边，避免形成色块
-        let branch_color = Color32::from_rgb(0x94, 0xA3, 0xB8);
-        let sw = Stroke::new((1.8 * scale).clamp(1.2, 2.4), branch_color);
-        for seg in TRUNK_SEGMENTS {
-            let pts = [
-                egui::pos2(sx(seg[0].0), sy(seg[0].1)),
-                egui::pos2(sx(seg[1].0), sy(seg[1].1)),
-                egui::pos2(sx(seg[2].0), sy(seg[2].1)),
-                egui::pos2(sx(seg[3].0), sy(seg[3].1)),
-            ];
-            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                pts, false, Color32::TRANSPARENT, sw,
-            ));
-        }
-        // 叶子：<=30 片着色（按 category 四色），其余为浅灰虚线种子位
-        let n = self.notes.len();
-        let shown = n.min(LEAF_SLOTS.len());
-        for (i, &(lx, ly)) in LEAF_SLOTS.iter().enumerate() {
-            let c = egui::pos2(sx(lx), sy(ly));
-            if i < shown {
-                let color = leaf_color_for(&self.notes[i].category);
-                let r = (6.5 * scale).clamp(3.5, 7.5);
-                painter.circle_filled(c, r, color);
-            } else {
-                let r = (5.5 * scale).clamp(3.0, 6.0);
-                painter.circle_stroke(c, r, Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1)));
-            }
-        }
-        // 超过上限的「＋N」：放在树区底部中央
-        if n > LEAF_SLOTS.len() {
-            painter.text(
-                egui::pos2(view.center().x, view.bottom() - 8.0),
-                Align2::CENTER_BOTTOM,
-                format!("+{}", n - LEAF_SLOTS.len()),
-                egui::FontId::proportional(13.0),
-                theme::warning(),
-            );
-        }
-    }
-
-    // ---------------- 右列：AI 助手卡（选中笔记后滑入） ----------------
+    // ---------------- 右列：AI 助手卡（选中笔记后从右侧滑入的浮层） ----------------
 
     fn ai_card_overlay(&mut self, ctx: &egui::Context, rect: egui::Rect) {
         let w = rect.width();
@@ -985,8 +865,8 @@ impl State {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, "AI", egui::FontId::proportional(12.0), Color32::WHITE);
             ui.label(RichText::new(format!("AI 助手 · {}", if kind == "series" { "系列" } else { "知识" })).size(15.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").on_hover_text("关闭").clicked() {
-                    self.close_detail();
+                if ui.small_button("×").on_hover_text("关闭 AI 助手浮层").clicked() {
+                    self.ai_panel_open = false;
                 }
             });
         });
@@ -1336,21 +1216,16 @@ impl State {
     fn split(&mut self, ui: &mut egui::Ui) {
         let avail_h = ui.available_height();
         let body_w = ui.available_width();
-        let left_w = 360.0;
-        let right_w_default = 412.0;
         let gap = 14.0;
 
-        // 固定三栏：左 360 | 弹性中栏 | 右 412。窗口收窄时右列收缩（下限 240），保证中栏可用。
-        let mut right_w = right_w_default;
-        let mut mid_w = body_w - left_w - right_w - gap * 2.0;
-        let mid_min = 240.0;
-        while mid_w < mid_min && right_w > 240.0 {
-            right_w -= 24.0;
-            mid_w = body_w - left_w - right_w - gap * 2.0;
-        }
-        if mid_w < 200.0 {
-            right_w = (body_w - left_w - gap * 2.0 - 200.0).max(220.0);
-            mid_w = body_w - left_w - right_w - gap * 2.0;
+        // 两栏：左 360 | 中弹性。窗口过窄时左栏保底 300，中栏保底 420（其它由 min 尺寸兜底）。
+        let mut left_w = 360.0f32;
+        let mut mid_w = body_w - left_w - gap;
+        let left_min = 300.0f32;
+        let mid_min = 420.0f32;
+        while mid_w < mid_min && left_w > left_min {
+            left_w -= 24.0;
+            mid_w = body_w - left_w - gap;
         }
         mid_w = mid_w.max(0.0);
 
@@ -1364,7 +1239,7 @@ impl State {
         };
 
         ui.horizontal_top(|ui| {
-            // 左栏：工作流（固定宽，白色侧栏）
+            // 左栏：工作流（白色侧栏）
             let (left_rect, _) = ui.allocate_exact_size(egui::vec2(left_w, avail_h), sense);
             ui.painter().rect_filled(left_rect, CornerRadius::ZERO, theme::card_color());
             let mut lu = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::top_down(egui::Align::Min)));
@@ -1381,6 +1256,7 @@ impl State {
 
             // 中栏：顶部工具栏（固定 header）+ 卡片墙 / 详情内容（弹性，可滚动）
             let (mid_rect, _) = ui.allocate_exact_size(egui::vec2(mid_w, avail_h), sense);
+            self.mid_rect = mid_rect;
             let mut mu = ui.new_child(UiBuilder::new().max_rect(mid_rect).layout(Layout::top_down(egui::Align::Min)));
             // ① 固定 header：标题行 + 搜索/动作行 + 筛选行（不随卡片滚动）
             self.mid_header(&mut mu, mid_w);
@@ -1399,15 +1275,13 @@ impl State {
                 .show(&mut cu, |ui| self.cardwall(ui));
             drop(cu);
             drop(mu);
-            draw_sep(ui, mid_rect.right() + gap * 0.5);
-            ui.add_space(gap);
 
-            // 右列：知识之树（常驻）/ AI 卡（选中后由 overlay 滑入覆盖）
-            let (right_rect, _) = ui.allocate_exact_size(egui::vec2(right_w, avail_h), sense);
-            self.right_rect = right_rect;
-            let mut ru = ui.new_child(UiBuilder::new().max_rect(right_rect).layout(Layout::top_down(egui::Align::Min)));
-            self.tree_card(&mut ru, avail_h);
-            let _ = ru;
+            // 右列矩形（无右栏）：AI 助手浮层落点 = 中栏右缘（宽 ~380，右侧贴边 16px）。
+            // 详情占满中栏；浮层覆盖其中右部，两者可同时看。
+            self.right_rect = egui::Rect::from_min_max(
+                egui::pos2(mid_rect.right() - 380.0, mid_rect.top()),
+                egui::pos2(mid_rect.right() - 16.0, mid_rect.bottom()),
+            );
         });
     }
 
@@ -1982,10 +1856,9 @@ impl State {
 
     fn detail_panel(&mut self, ctx: &egui::Context, mid_rect: egui::Rect) {
         let inset = 10.0f32;
+        // 面板占满中栏区域（AI 助手浮层覆盖其右部，两者可同屏）。
         let target_w = (mid_rect.width() - inset * 2.0).max(240.0f32);
-        // 面板右缘最多到右列左缘：保证右列（知识之树/AI 卡）始终可见；
-        // 面板可压住窄列区域，但绝不超过右列。
-        let max_right = self.right_rect.left();
+        let max_right = mid_rect.right();
         let available_w = max_right - mid_rect.left() - inset;
         let min_w = 240.0f32.min(available_w);
         let w = target_w.min(available_w).max(min_w);
@@ -2888,23 +2761,6 @@ fn zh(text: &str) -> String {
 }
 
 // ---------------- M3 自由函数 ----------------
-
-/// 叶子颜色（分类着色：历史/金融金黄、AI 蓝、营销紫、书橙）。
-fn leaf_gold() -> Color32 { Color32::from_rgb(0xF5, 0x9E, 0x0B) }
-fn leaf_blue() -> Color32 { Color32::from_rgb(0x3B, 0x82, 0xF6) }
-fn leaf_purple() -> Color32 { Color32::from_rgb(0x8B, 0x5C, 0xF6) }
-fn leaf_orange() -> Color32 { Color32::from_rgb(0xF9, 0x73, 0x16) }
-fn leaf_default() -> Color32 { Color32::from_rgb(0x10, 0xB9, 0x81) }
-
-fn leaf_color_for(cat: &str) -> Color32 {
-    match cat {
-        "gold" => leaf_gold(),
-        "blue" => leaf_blue(),
-        "purple" => leaf_purple(),
-        "orange" => leaf_orange(),
-        _ => leaf_default(),
-    }
-}
 
 /// 来源胶囊：[来源 mm:ss]，点击返回 true。
 fn src_pill(ui: &mut egui::Ui, label: &str) -> bool {
