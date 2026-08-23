@@ -1494,29 +1494,17 @@ impl State {
 
     // ---------------- 音视频封面 / 占位 ----------------
 
-    /// 卡片封面：本地封面图优先（覆盖裁切）；否则按类别渐变 + 居中类别图标。
-    /// 顶部叠加「类别」+「状态」两个徽标；加载失败统一走渐变+图标，绝不显示「[」占位字符。
+    /// 卡片封面：按 v0.6 原型 —— 淡色渐变底 + 居中紫色线稿图标（不用视频缩略图）。
+    /// 顶部叠加「类别」+「状态」两个徽标；失败/无数据同走渐变+图标，绝不显示「[」占位字符。
     fn card_cover(&mut self, ui: &mut egui::Ui, n: &NoteCard, w: f32) {
         let h = 118.0;
         let (c1, c2) = category_gradient(&n.category);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
         let painter = ui.painter_at(rect);
 
-        // 封面底：若有图且已加载成功 → 覆盖裁切；否则渐变 + 图标
-        let mut img_ok = false;
-        if let Some(cover) = &n.cover {
-            let url = self.cover_url(cover);
-            self.request_image(&n.id, &url);
-            if let Some(tex) = self.textures.get(&n.id) {
-                fill_gradient_rect(ui.painter(), rect, c1, c2, 8);
-                draw_img_cover(ui, tex, rect);
-                img_ok = true;
-            }
-        }
-        if !img_ok {
-            fill_gradient_rect(ui.painter(), rect, c1, c2, 8);
-            paint_cover_icon(ui.painter(), rect, &n.kind, theme::accent(), 30.0);
-        }
+        // 封面底：淡渐变 + 线稿图标（原型约定：不显示缩略图）
+        fill_gradient_rect(ui.painter(), rect, c1, c2, 8);
+        paint_cover_icon(ui.painter(), rect, &n.kind, theme::accent(), 30.0);
 
         // 左上角类别徽标（半透明白底 + 紫色文字）
         paint_badge(
@@ -1687,7 +1675,7 @@ impl State {
             });
         });
         ui.add_space(10.0);
-        // meta-line：共 N 条记录（居中）+ 右侧重载
+        // meta-line：共 N 条记录（居中，原型样式；重载入口弱化为右上角小图标）
         ui.horizontal(|ui| {
             ui.add_space((ui.available_width() - 80.0) / 2.0);
             ui.label(
@@ -1699,7 +1687,11 @@ impl State {
                 ui.spinner();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("⟳ 重载").on_hover_text("重新加载卡片墙").clicked() {
+                if ui
+                    .small_button("重载")
+                    .on_hover_text("重新加载卡片墙")
+                    .clicked()
+                {
                     self.reload_notes();
                 }
             });
