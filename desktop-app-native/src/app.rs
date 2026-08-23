@@ -3246,18 +3246,24 @@ impl VideoLensApp {
         if std::env::var("SHIYU_SHOT").is_err() {
             return;
         }
-        let autoview = std::env::var("SHIYU_AUTOVIEW").is_ok();
-        if autoview && !self.debug_loaded && self.debug_start.elapsed().as_secs_f32() > 2.0 {
+        let autoview = std::env::var("SHIYU_AUTOVIEW").ok();
+        let workbench_autoview = autoview.as_deref() == Some("workbench");
+        if autoview.is_some() && !self.debug_loaded && self.debug_start.elapsed().as_secs_f32() > 2.0 {
             self.debug_loaded = true;
-            if let Some(first) = self.history.entries().first() {
+            if workbench_autoview {
+                self.view = View::Workbench;
+            } else if let Some(first) = self.history.entries().first() {
                 let id = first.id.clone();
                 self.selected_history = Some(id.clone());
                 self.detail = state::load_history_detail(self.history.root_dir(), &id);
                 self.view = View::Library;
             }
         }
-        let want = if autoview { 2 } else { 1 };
-        let target_t = if self.shot_requested == 0 { 1.2 } else { 5.0 };
+        let want = std::env::var("SHIYU_SHOT_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2);
+        let target_t = 4.0 + 7.0 * self.shot_requested as f32;
         if self.shot_requested < want
             && self.debug_start.elapsed().as_secs_f32() > target_t
         {

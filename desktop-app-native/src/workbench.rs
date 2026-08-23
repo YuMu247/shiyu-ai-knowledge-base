@@ -129,6 +129,12 @@ pub struct State {
     tx: Sender<WbEvent>,
     rx: Receiver<WbEvent>,
 
+    // 调试截图（SHIYU_AUTOVIEW=workbench）：1.2s/5.0s 两次截帧 → 卡片墙+树 / 详情+窄列+AI 卡
+    debug_autoview: bool,
+    debug_opened: bool,
+    debug_asked: bool,
+    debug_start: std::time::Instant,
+
     // 卡片墙
     notes: Vec<NoteCard>,
     notes_loading: bool,
@@ -236,6 +242,10 @@ impl State {
             mid_reader_open_idx: HashSet::new(),
             mid_rect: egui::Rect::ZERO,
             right_rect: egui::Rect::ZERO,
+            debug_autoview: std::env::var("SHIYU_AUTOVIEW").as_deref() == Ok("workbench"),
+            debug_opened: false,
+            debug_asked: false,
+            debug_start: std::time::Instant::now(),
         }
     }
 
@@ -247,6 +257,30 @@ impl State {
         // 首次进入（或强制重载后）拉取卡片墙
         if !self.notes_loaded && !self.notes_loading && self.notes_error.is_none() {
             self.reload_notes();
+        }
+
+        // 调试：SHIYU_AUTOVIEW=workbench 时，8 秒后自动打开第一条笔记（配合 SHIYU_SHOT 截帧：
+        // 第 1 帧=卡片墙+树(idle)，第 3 帧=详情+窄列+AI 卡）。
+        if self.debug_autoview {
+            if self.notes_error.is_some() && !self.notes_loading && !self.notes_loaded {
+                self.reload_notes(); // 后端启动慢：自动重试直到拉通
+            }
+            if !self.debug_opened && self.notes_loaded && !self.notes.is_empty()
+                && self.debug_start.elapsed().as_secs_f32() > 8.0
+                && self.active.is_none() && self.active_id.is_none()
+            {
+                let card = self.notes[0].clone();
+                self.open_note(&card);
+                self.debug_opened = true;
+            }
+            // 9.5s 自动提问（真实 ask 调用）→ 第三帧可截到真实 AI 回答
+            if self.debug_opened && !self.debug_asked
+                && self.debug_start.elapsed().as_secs_f32() > 9.5
+            {
+                self.debug_asked = true;
+                self.ai_input = "营销里客户关系怎么管？一句话".into();
+                self.ai_ask();
+            }
         }
 
         // 动画 / 加载中持续重绘
