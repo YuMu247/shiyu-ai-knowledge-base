@@ -44,6 +44,7 @@ impl Http {
     }
 
     /// POST JSON 并返回原始字节（用于 PDF 导出等二进制响应）。
+    #[allow(dead_code)]
     pub fn post_json_bytes(&self, path: &str, payload: &serde_json::Value) -> Result<Vec<u8>, String> {
         let url = format!("{}{}", self.base, path);
         let resp = self
@@ -72,6 +73,7 @@ impl Http {
     }
 
     /// 上传本地视频（multipart）：file 字段 + language 表单 + 可选 API 配置。
+    #[allow(dead_code)]
     pub fn post_upload(
         &self,
         path: &str,
@@ -128,6 +130,7 @@ impl Http {
 
 // ---- 后端响应结构 ----
 
+#[allow(dead_code)]
 #[derive(Clone, Deserialize)]
 pub struct ResolveResult {
     #[serde(default)] pub platform: String,
@@ -149,6 +152,7 @@ pub struct Page {
 }
 
 /// 批量任务创建响应里的单个分P任务。
+#[allow(dead_code)]
 #[derive(Clone, Deserialize)]
 pub struct BatchJob {
     #[serde(default)] pub job_id: String,
@@ -156,6 +160,7 @@ pub struct BatchJob {
     #[serde(default)] pub part: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Deserialize)]
 pub struct BatchCreated {
     #[serde(default)] pub batch_id: String,
@@ -163,6 +168,7 @@ pub struct BatchCreated {
 }
 
 /// 批量任务进度里的单个分P状态。
+#[allow(dead_code)]
 #[derive(Clone, Deserialize)]
 pub struct BatchJobStatus {
     #[serde(default)] pub job_id: String,
@@ -174,12 +180,14 @@ pub struct BatchJobStatus {
     #[serde(default)] pub title: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Deserialize)]
 pub struct BatchStatus {
     #[serde(default)] pub batch_id: String,
     #[serde(default)] pub jobs: Vec<BatchJobStatus>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Deserialize)]
 pub struct JobStatus {
     #[serde(default)] pub id: String,

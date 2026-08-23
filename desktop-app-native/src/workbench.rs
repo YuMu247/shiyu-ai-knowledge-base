@@ -40,6 +40,7 @@ mod theme {
     pub fn card_color() -> egui::Color32 { egui::Color32::from_rgb(0xFF, 0xFF, 0xFF) }
     pub fn text() -> egui::Color32 { egui::Color32::from_rgb(0x14, 0x18, 0x24) }
     pub fn muted() -> egui::Color32 { egui::Color32::from_rgb(0x5A, 0x64, 0x78) }
+    #[allow(dead_code)]
     pub fn faint() -> egui::Color32 { egui::Color32::from_rgb(0x9A, 0xA3, 0xB5) }
     pub fn border() -> egui::Color32 { egui::Color32::from_rgb(0xE7, 0xE9, 0xEF) }
     pub fn accent() -> egui::Color32 { egui::Color32::from_rgb(0x4F, 0x46, 0xE5) }
@@ -122,6 +123,8 @@ enum WbEvent {
     ImageLoaded(String, Result<egui::ColorImage, String>),
     /// ask 结果：(note_id, 回答)。
     AskResult(String, Result<AiAnswer, String>),
+    /// 成本估算结果：(提交快照, 估算值)。
+    CostEstimated(WbCostConfirm, serde_json::Value),
 }
 
 // ---------------- M3：AI 助手 / 知识之树 / 窄列 类型 ----------------
@@ -269,16 +272,43 @@ pub struct State {
     ai_log: Vec<AiMsg>,
     ai_asking: bool,
     ai_overview_open: bool,
-    // 窄列（思维导图 / 全文阅读）
-    mid_mm_open: bool,
+    // 详情面板 tabs：0=总览 / 1=思维导图 / 2=全文（原窄列内容并入 tabs）。
+    detail_tab: usize,
+    // 思维导图 tab 交互
     mid_mm_selected: Option<usize>,
-    mid_reader_open: bool,
+    // 全文 tab 折叠章节
     mid_reader_open_idx: HashSet<usize>,
-    // 左栏底部「设置 / AI 设置」点击 → 置位，app.rs 检测后切到设置视图。
+    // 左栏底部「设置 / AI 设置」→ 置位，app.rs 检测后打开对应弹窗。
     open_settings: bool,
+    open_ai_settings: bool,
+    // 工具栏动作意图（app.rs 消费并执行：删除/导出/发布），重新生成在本模块内完成。
+    action: Option<WbAction>,
+    // 左栏「一键提交」前的成本确认弹窗（复用后端 cost-estimate 接口）。
+    cost_confirm: Option<WbCostConfirm>,
+    // 待二次确认删除的笔记 id（弹窗确认后向上层发 WbAction::Delete）。
+    confirm_delete_id: Option<String>,
     // 布局：中列（详情面板 overlay）与右列（AI 卡 overlay）的分配区域
     mid_rect: egui::Rect,
     right_rect: egui::Rect,
+}
+
+/// 工作台向上层（app.rs）发出的用户动作意图。
+pub enum WbAction {
+    /// 发布/导出：携带 note_id 与标题。
+    Publish(String, String),
+    Export(String, String),
+    /// 删除：仅需 note_id。
+    Delete(String),
+}
+
+/// 成本确认弹窗快照（复用后端 /api/jobs/cost-estimate + CostConfirm 思路）。
+#[derive(Clone)]
+struct WbCostConfirm {
+    url: String,
+    title: String,
+    bvid: String,
+    pages: Vec<serde_json::Value>,
+    est: serde_json::Value,
 }
 
 impl State {
@@ -322,13 +352,16 @@ impl State {
             ai_log: Vec::new(),
             ai_asking: false,
             ai_overview_open: true,
-            mid_mm_open: true,
+            detail_tab: 0,
             mid_mm_selected: None,
-            mid_reader_open: false,
             mid_reader_open_idx: HashSet::new(),
             mid_rect: egui::Rect::ZERO,
             right_rect: egui::Rect::ZERO,
             open_settings: false,
+            open_ai_settings: false,
+            action: None,
+            cost_confirm: None,
+            confirm_delete_id: None,
             debug_autoview: std::env::var("SHIYU_AUTOVIEW").as_deref() == Ok("workbench"),
             debug_opened: false,
             debug_asked: false,
@@ -336,11 +369,41 @@ impl State {
         }
     }
 
-    /// 左栏「设置 / AI 设置」被点击后，app.rs 在每次渲染后调用以切到设置视图。
+    /// 左栏「设置 / AI 设置」被点击后，app.rs 在每次渲染后调用以打开对应弹窗。
     pub fn take_open_settings(&mut self) -> bool {
         let v = self.open_settings;
         self.open_settings = false;
         v
+    }
+
+    /// 是否请求打开 AI 设置弹窗。
+    pub fn take_open_ai_settings(&mut self) -> bool {
+        let v = self.open_ai_settings;
+        self.open_ai_settings = false;
+        v
+    }
+
+    /// 取走一个待上层执行的动作（删除/导出/发布）。
+    pub fn take_action(&mut self) -> Option<WbAction> {
+        self.action.take()
+    }
+
+    /// 供上层删除/发布后同步刷新卡片墙（也作为本模块的加载入口）。
+    pub fn reload_notes(&mut self) {
+        if self.notes_loading {
+            return;
+        }
+        self.notes_loaded = false;
+        self.notes_error = None;
+        self.notes_loading = true;
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let r = http
+                .get_json("/api/notes")
+                .and_then(|b| parse_notes(&b));
+            let _ = tx.send(WbEvent::NotesLoaded(r));
+        });
     }
 
     // ---------------- 顶层渲染入口 ----------------
@@ -379,36 +442,51 @@ impl State {
             }
         }
 
-        // 动画 / 加载中持续重绘
+        // 动画 / 加载中持续重绘（若非 busy，以下动画收敛后自会停止调度，空闲帧零重绘）。
         if self.notes_loading || self.active_loading || self.wf_resolving || self.wf_submitting || self.ai_asking {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
+        // 详情面板滑入滑出（0..1）：阻尼收敛，结束后 snap 到目标并停止 repaint。
         let target = if self.detail_open { 1.0 } else { 0.0 };
         let diff = target - self.detail_slide;
-        if diff.abs() > 0.005 {
-            self.detail_slide += diff * 0.30;
-            ui.ctx().request_repaint_after(Duration::from_millis(8));
-        } else if !self.detail_open && self.active.is_some() {
-            // 滑出完成 → 清空详情数据
-            self.active = None;
-            self.series = None;
-            self.active_id = None;
-            self.active_page = 0;
-            self.seek_target = 0.0;
-            self.seek_display = 0.0;
+        if diff.abs() > 0.004 {
+            self.detail_slide += diff * 0.28;
+            if self.detail_slide.abs() < 0.004 {
+                self.detail_slide = 0.0;
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if self.detail_slide != target {
+            self.detail_slide = target;
+            if !self.detail_open && self.active.is_some() {
+                // 滑出完成 → 清空详情数据
+                self.active = None;
+                self.series = None;
+                self.active_id = None;
+                self.active_page = 0;
+                self.detail_tab = 0;
+                self.seek_target = 0.0;
+                self.seek_display = 0.0;
+            }
         }
-        // AI 助手卡滑入滑出动画（0..1）
+        // AI 助手卡滑入滑出（0..1）
         let ai_target = if self.detail_open { 1.0 } else { 0.0 };
         let adiff = ai_target - self.ai_slide;
-        if adiff.abs() > 0.005 {
-            self.ai_slide += adiff * 0.30;
-            ui.ctx().request_repaint_after(Duration::from_millis(8));
+        if adiff.abs() > 0.004 {
+            self.ai_slide += adiff * 0.28;
+            if self.ai_slide.abs() < 0.004 {
+                self.ai_slide = 0.0;
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if self.ai_slide != ai_target {
+            self.ai_slide = ai_target;
         }
         // 预览条动画
         let seek_diff = self.seek_target - self.seek_display;
-        if seek_diff.abs() > 0.1 {
-            self.seek_display += seek_diff * 0.25;
-            ui.ctx().request_repaint_after(Duration::from_millis(8));
+        if seek_diff.abs() > 0.08 {
+            self.seek_display += seek_diff * 0.22;
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if self.seek_display != self.seek_target {
+            self.seek_display = self.seek_target;
         }
 
         self.split(ui);
@@ -420,6 +498,154 @@ impl State {
         // 详情面板 overlay（只盖中列区域）
         if self.detail_open || self.detail_slide > 0.02 {
             self.detail_panel(ui.ctx(), self.mid_rect);
+        }
+
+        // 删除二次确认弹窗（浅色大圆角）
+        if self.confirm_delete_id.is_some() {
+            self.delete_confirm_dialog(ui.ctx());
+        }
+        // 左栏「一键提交」成本确认弹窗
+        if self.cost_confirm.is_some() {
+            self.cost_confirm_dialog(ui.ctx());
+        }
+    }
+
+    // ---------------- 弹窗：删除二次确认 / 成本确认 ----------------
+
+    fn delete_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete_id.clone() else {
+            return;
+        };
+        let title = self
+            .active
+            .as_ref()
+            .filter(|d| d.entry.id == id)
+            .map(|d| d.entry.title.clone())
+            .unwrap_or_default();
+        let mut close = false;
+        let mut confirmed = false;
+        egui::Window::new("wb_delete_confirm")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::card_color())
+                    .stroke(Stroke::new(1.0, theme::border()))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.label(RichText::new("删除笔记").strong().size(15.0));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("确认删除《{}》？此操作不可恢复。", zh(&title)))
+                        .size(12.5)
+                        .color(theme::muted()),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("确认删除").color(Color32::WHITE))
+                                .fill(theme::danger()),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+        if close {
+            self.confirm_delete_id = None;
+        }
+        if confirmed {
+            self.confirm_delete_id = None;
+            self.action = Some(WbAction::Delete(id));
+        }
+    }
+
+    /// 左栏「一键提交」成本确认弹窗（复用后端 /api/jobs/cost-estimate 思路）。
+    fn cost_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(cc) = self.cost_confirm.clone() else {
+            return;
+        };
+        let est = &cc.est;
+        let cny = est.get("cny").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let peak = est.get("peak").and_then(|v| v.as_bool()).unwrap_or(false);
+        let peak_text = est.get("peak_text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let n_blocks = est.get("n_blocks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let in_tok = est.get("tokens").and_then(|t| t.get("input")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let out_tok = est.get("tokens").and_then(|t| t.get("output")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let jobs = est.get("jobs").and_then(|v| v.as_i64()).unwrap_or(1);
+        let mut close = false;
+        let mut confirmed = false;
+        egui::Window::new("wb_cost_confirm")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::card_color())
+                    .stroke(Stroke::new(1.0, theme::border()))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("💰").size(22.0));
+                    ui.label(RichText::new("确认 AI 总结成本").strong().size(15.0));
+                });
+                ui.add_space(8.0);
+                ui.label(format!("预计花费 **¥{:.2}**（{}）", cny, peak_text));
+                ui.label(
+                    RichText::new(format!(
+                        "约 {n_blocks} 个文本片段 · 输入约 {}k / 输出约 {}k token · {jobs} 个任务",
+                        in_tok / 1000,
+                        out_tok / 1000,
+                    ))
+                    .size(12.0)
+                    .color(theme::muted()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if peak {
+                        "当前为高峰时段(9:00-12:00 / 14:00-18:00),价格为高峰价。"
+                    } else {
+                        "当前为空闲时段,享受半价。"
+                    })
+                    .size(11.5)
+                    .color(theme::muted()),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("确认开始").color(Color32::WHITE))
+                                .fill(theme::accent()),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+        if close {
+            self.cost_confirm = None;
+        }
+        if confirmed {
+            self.cost_confirm = None;
+            self.wf_submit_confirm(cc);
         }
     }
 
@@ -553,27 +779,14 @@ impl State {
                     };
                     self.ai_log.push(msg);
                 }
+                WbEvent::CostEstimated(snapshot, est) => {
+                    self.cost_confirm = Some(WbCostConfirm { est, ..snapshot });
+                }
             }
         }
     }
 
     // ---------------- 数据加载 ----------------
-
-    fn reload_notes(&mut self) {
-        if self.notes_loading {
-            return;
-        }
-        self.notes_loading = true;
-        self.notes_error = None;
-        let http = self.http.clone();
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let r = http
-                .get_json("/api/notes")
-                .and_then(|b| parse_notes(&b));
-            let _ = tx.send(WbEvent::NotesLoaded(r));
-        });
-    }
 
     fn load_note(&mut self, id: String) {
         self.active_id = Some(id.clone());
@@ -618,15 +831,22 @@ impl State {
         self.detail_open = false;
     }
 
-    /// 切换笔记时重置 AI 对话 / 窄列交互状态（ask 围绕当前笔记）。
+    /// 重新生成当前笔记：重新拉取详情 + 重置 AI 概览（触发后台 /api/notes/{id} 重建概要）。
+    fn regen_active(&mut self) {
+        let Some(id) = self.active_id.clone() else {
+            return;
+        };
+        self.load_note(id);
+    }
+
+    /// 切换笔记时重置 AI 对话 / 详情 tabs 交互状态（ask 围绕当前笔记）。
     fn reset_m3_context(&mut self) {
         self.ai_log.clear();
         self.ai_input.clear();
         self.ai_asking = false;
         self.ai_overview_open = true;
-        self.mid_mm_open = true;
+        self.detail_tab = 0;
         self.mid_mm_selected = None;
-        self.mid_reader_open = false;
         self.mid_reader_open_idx.clear();
     }
 
@@ -636,9 +856,9 @@ impl State {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("知识之树").strong().size(14.0));
+                ui.label(RichText::new("知识之树").strong().size(15.0));
             });
-            ui.label(RichText::new("每片叶子 = 一个知识点").color(theme::muted()).size(11.5));
+            ui.label(RichText::new("每片叶子 = 一个知识点").color(theme::muted()).size(12.0));
             ui.add_space(4.0);
             // 画树区域：给下方计数 + 图例预留空间，保证不被截断
             let reserve = 150.0;
@@ -650,9 +870,9 @@ impl State {
             let n = self.notes.len();
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("已生长").color(theme::muted()).size(11.5));
-                    ui.label(RichText::new(format!("{n}")).strong().size(13.0).color(theme::accent()));
-                    ui.label(RichText::new("/ 上限 30 片").color(theme::muted()).size(11.5));
+                    ui.label(RichText::new("已生长").color(theme::muted()).size(12.0));
+                    ui.label(RichText::new(format!("{n}")).strong().size(13.5).color(theme::accent()));
+                    ui.label(RichText::new("/ 上限 30 片").color(theme::muted()).size(12.0));
                     if n > 30 {
                         ui.label(RichText::new(format!("+{}", n - 30)).size(12.5).strong().color(theme::warning()));
                     }
@@ -665,7 +885,7 @@ impl State {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, color);
-                        ui.label(RichText::new(label).size(11.0).color(theme::muted()));
+                        ui.label(RichText::new(label).size(12.0).color(theme::muted()));
                     });
                 }
             });
@@ -965,147 +1185,126 @@ impl State {
 
     // ---------------- 中间窄列：思维导图 / 全文阅读 ----------------
 
-    fn mid_narrow(&mut self, ui: &mut egui::Ui) {
-        let det = self.active.clone();
-        if det.is_none() {
+    // ---------------- 详情面板 Tabs：总览 / 思维导图 / 全文 ----------------
+
+    /// Tab 0：总览 —— 现有文档流概要。
+    fn tab_overview(&mut self, ui: &mut egui::Ui, det: &NoteDetail) {
+        if det.doc.is_empty() {
+            ui.weak("暂无文档流。");
+            return;
+        }
+        for b in &det.doc {
+            self.doc_block(ui, b, det.entry.duration());
+        }
+    }
+
+    /// Tab 1：思维导图 —— mindmap.children 胶囊 + 点击说明。
+    fn tab_mindmap(&mut self, ui: &mut egui::Ui, det: &NoteDetail) {
+        let children = det.structured.mindmap.children.clone();
+        if children.is_empty() {
             ui.vertical_centered(|ui| {
-                ui.add_space(20.0);
-                ui.label(RichText::new("加载中…").color(theme::muted()).size(12.0));
+                ui.add_space(16.0);
+                ui.label(RichText::new("暂无聊点").color(theme::muted()).size(12.5));
             });
             return;
         }
-        let det = det.unwrap();
-        self.narrow_card_mm(ui, &det);
-        ui.add_space(10.0);
-        self.narrow_card_reader(ui, &det);
-    }
-
-    fn narrow_card_mm(&mut self, ui: &mut egui::Ui, det: &NoteDetail) {
-        egui::Frame::new()
-            .fill(theme::card_color())
-            .stroke(Stroke::new(1.0, theme::border()))
-            .corner_radius(CornerRadius::same(20))
-            .inner_margin(Margin::same(0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let header = ui
-                    .horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("思维导图").strong().size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(if self.mid_mm_open { "▾" } else { "▸" }).color(theme::muted()));
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if header.clicked() {
-                    self.mid_mm_open = !self.mid_mm_open;
+        ui.horizontal_wrapped(|ui| {
+            for (i, node) in children.iter().enumerate() {
+                let selected = self.mid_mm_selected == Some(i);
+                if mid_chip(ui, &node.title, selected).clicked() {
+                    self.mid_mm_selected = Some(i);
                 }
-                if self.mid_mm_open {
-                    ui.add_space(4.0);
-                    let children = det.structured.mindmap.children.clone();
-                    if children.is_empty() {
-                        ui.label(RichText::new("暂无聊点").color(theme::muted()).size(11.5));
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, node) in children.iter().enumerate() {
-                                let selected = self.mid_mm_selected == Some(i);
-                                if mid_chip(ui, &node.title, selected).clicked() {
-                                    self.mid_mm_selected = Some(i);
-                                }
-                            }
-                        });
-                        if let Some(i) = self.mid_mm_selected {
-                            if let Some(node) = children.get(i) {
-                                if !node.detail.is_empty() {
-                                    ui.add_space(6.0);
-                                    egui::Frame::new()
-                                        .fill(theme::bg())
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(8, 6))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add(egui::Label::new(RichText::new(zh(&node.detail)).size(11.0).color(theme::muted())).wrap());
-                                        });
-                                }
-                            }
-                        }
-                    }
-                    ui.add_space(8.0);
-                }
-            });
-    }
-
-    fn narrow_card_reader(&mut self, ui: &mut egui::Ui, det: &NoteDetail) {
-        egui::Frame::new()
-            .fill(theme::card_color())
-            .stroke(Stroke::new(1.0, theme::border()))
-            .corner_radius(CornerRadius::same(20))
-            .inner_margin(Margin::same(0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let header = ui
-                    .horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("全文阅读").strong().size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(if self.mid_reader_open { "▾" } else { "▸" }).color(theme::muted()));
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if header.clicked() {
-                    self.mid_reader_open = !self.mid_reader_open;
-                }
-                if self.mid_reader_open {
-                    let sections = group_doc(&det.doc);
-                    if sections.is_empty() {
-                        ui.label(RichText::new("暂无全文").color(theme::muted()).size(11.5));
-                    }
-                    for (i, sec) in sections.iter().enumerate() {
-                        let open = self.mid_reader_open_idx.contains(&i);
-                        let header_resp = ui
-                            .horizontal(|ui| {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(zh(&sec.heading))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(if open { theme::accent() } else { theme::text() }),
-                                );
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        if header_resp.clicked() {
-                            if open {
-                                self.mid_reader_open_idx.remove(&i);
-                            } else {
-                                self.mid_reader_open_idx.insert(i);
-                            }
-                        }
-                        if open {
+            }
+        });
+        if let Some(i) = self.mid_mm_selected {
+            if let Some(node) = children.get(i) {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(theme::bg())
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(&node.title)
+                                .strong()
+                                .size(13.0)
+                                .color(theme::accent()),
+                        );
+                        if !node.detail.is_empty() {
                             ui.add_space(4.0);
-                            for b in &sec.blocks {
-                                self.reader_block(ui, b);
-                                ui.add_space(2.0);
-                            }
-                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(zh(&node.detail)).size(13.0).color(theme::text()),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("暂无说明").color(theme::muted()).size(12.0));
                         }
-                    }
-                    ui.add_space(8.0);
-                }
-            });
+                    });
+            }
+        }
     }
 
+    /// Tab 2：全文 —— 按 heading 折叠章节，[来源 mm:ss] 可点定位。
+    fn tab_fulltext(&mut self, ui: &mut egui::Ui, det: &NoteDetail) {
+        let sections = group_doc(&det.doc);
+        if sections.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(16.0);
+                ui.label(RichText::new("暂无全文").color(theme::muted()).size(12.5));
+            });
+            return;
+        }
+        for (i, sec) in sections.iter().enumerate() {
+            let open = self.mid_reader_open_idx.contains(&i);
+            let header_resp = ui
+                .horizontal(|ui| {
+                    ui.label(
+                        RichText::new(zh(&sec.heading))
+                            .size(14.0)
+                            .strong()
+                            .color(if open { theme::accent() } else { theme::text() }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if open { "▾" } else { "▸" }).color(theme::muted()),
+                        );
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if header_resp.clicked() {
+                if open {
+                    self.mid_reader_open_idx.remove(&i);
+                } else {
+                    self.mid_reader_open_idx.insert(i);
+                }
+            }
+            if open {
+                ui.add_space(4.0);
+                for b in &sec.blocks {
+                    self.reader_block(ui, b);
+                    ui.add_space(2.0);
+                }
+                ui.add_space(6.0);
+            }
+        }
+    }
+
+    /// 全文读取的单个文档块（[来源 mm:ss] 蓝/紫胶囊可点 → 预览条定位）。
     fn reader_block(&mut self, ui: &mut egui::Ui, b: &crate::app::DocBlock) {
         let t = b.time.as_ref();
         match b.block_type.as_str() {
             "bullet" => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("•").color(theme::accent()).size(11.5));
-                    ui.add(egui::Label::new(RichText::new(zh(&b.text)).size(11.5).color(theme::muted())).wrap());
+                    ui.label(RichText::new("•").color(theme::accent()).size(13.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(zh(&b.text)).size(13.0).color(theme::text()))
+                            .wrap(),
+                    );
                     if let Some(t) = t {
                         if src_pill(ui, &format!("[来源 {}]", t.mmss)) {
                             self.seek_target = t.sec as f32;
@@ -1115,7 +1314,10 @@ impl State {
             }
             "para" => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(RichText::new(zh(&b.text)).size(11.5).color(theme::muted())).wrap());
+                    ui.add(
+                        egui::Label::new(RichText::new(zh(&b.text)).size(13.0).color(theme::text()))
+                            .wrap(),
+                    );
                     if let Some(t) = t {
                         if src_pill(ui, &format!("[来源 {}]", t.mmss)) {
                             self.seek_target = t.sec as f32;
@@ -1124,42 +1326,31 @@ impl State {
                 });
             }
             _ => {
-                ui.label(RichText::new(zh(&b.text)).size(11.5).color(theme::muted()));
+                ui.label(RichText::new(zh(&b.text)).size(13.0).color(theme::text()));
             }
         }
     }
 
-    // ---------------- 左右分栏 ----------------
+    // ---------------- 左右分栏（v0.6 单屏：左 360 | 中弹性 | 右 412，无窄列） ----------------
 
     fn split(&mut self, ui: &mut egui::Ui) {
         let avail_h = ui.available_height();
         let body_w = ui.available_width();
         let left_w = 360.0;
         let right_w_default = 412.0;
-        let narrow_w = 196.0;
-        let want_narrow = self.detail_open || self.detail_slide > 0.02;
         let gap = 14.0;
 
-        // 固定三栏：左 360 | 弹性 | 右 412。窗口收窄时右列收缩（下限 240），
-        // 保证左+中+右(+窄列)+空隙 恰好填满 body_w，右列始终可见。
-        let mut narrow_on = want_narrow;
-        let mut boundaries = if narrow_on { 3 } else { 2 };
+        // 固定三栏：左 360 | 弹性中栏 | 右 412。窗口收窄时右列收缩（下限 240），保证中栏可用。
         let mut right_w = right_w_default;
-        let mut mid_w = body_w - left_w - right_w - (if narrow_on { narrow_w } else { 0.0 }) - gap * boundaries as f32;
-        let mid_min = 200.0;
+        let mut mid_w = body_w - left_w - right_w - gap * 2.0;
+        let mid_min = 240.0;
         while mid_w < mid_min && right_w > 240.0 {
             right_w -= 24.0;
-            mid_w = body_w - left_w - right_w - (if narrow_on { narrow_w } else { 0.0 }) - gap * boundaries as f32;
+            mid_w = body_w - left_w - right_w - gap * 2.0;
         }
-        if mid_w < 160.0 {
-            // 窗口太窄：放弃窄列，优先保住右列
-            narrow_on = false;
-            boundaries = 2;
-            mid_w = body_w - left_w - right_w - gap * boundaries as f32;
-            if mid_w < 160.0 {
-                right_w = (body_w - left_w - gap * boundaries as f32 - 160.0).max(220.0);
-                mid_w = body_w - left_w - right_w - gap * boundaries as f32;
-            }
+        if mid_w < 200.0 {
+            right_w = (body_w - left_w - gap * 2.0 - 200.0).max(220.0);
+            mid_w = body_w - left_w - right_w - gap * 2.0;
         }
         mid_w = mid_w.max(0.0);
 
@@ -1188,32 +1379,28 @@ impl State {
             draw_sep(ui, left_rect.right() + gap * 0.5);
             ui.add_space(gap);
 
-            // 中栏：卡片墙（弹性）
+            // 中栏：顶部工具栏（固定 header）+ 卡片墙 / 详情内容（弹性，可滚动）
             let (mid_rect, _) = ui.allocate_exact_size(egui::vec2(mid_w, avail_h), sense);
-            self.mid_rect = mid_rect;
             let mut mu = ui.new_child(UiBuilder::new().max_rect(mid_rect).layout(Layout::top_down(egui::Align::Min)));
+            // ① 固定 header：标题行 + 搜索/动作行 + 筛选行（不随卡片滚动）
+            self.mid_header(&mut mu, mid_w);
+            // ② 内容区：详情打开时被详情面板覆盖；否则卡片墙滚动
+            let content_top = mu.min_rect().bottom().max(mid_rect.top());
+            let content_rect = egui::Rect::from_min_max(
+                egui::pos2(mid_rect.left(), content_top),
+                mid_rect.right_bottom(),
+            );
+            self.mid_rect = content_rect;
+            let mut cu = ui.new_child(UiBuilder::new().max_rect(content_rect).layout(Layout::top_down(egui::Align::Min)));
             egui::ScrollArea::vertical()
                 .id_salt("wb_grid")
-                .max_height(avail_h)
+                .max_height(content_rect.height())
                 .auto_shrink([false, false])
-                .show(&mut mu, |ui| self.cardwall(ui));
+                .show(&mut cu, |ui| self.cardwall(ui));
+            drop(cu);
             drop(mu);
             draw_sep(ui, mid_rect.right() + gap * 0.5);
             ui.add_space(gap);
-
-            // 窄列（详情打开时）
-            if narrow_on {
-                let (nrect, _) = ui.allocate_exact_size(egui::vec2(narrow_w, avail_h), sense);
-                let mut nu = ui.new_child(UiBuilder::new().max_rect(nrect).layout(Layout::top_down(egui::Align::Min)));
-                egui::ScrollArea::vertical()
-                    .id_salt("wb_narrow")
-                    .max_height(avail_h)
-                    .auto_shrink([false, false])
-                    .show(&mut nu, |ui| self.mid_narrow(ui));
-                drop(nu);
-                draw_sep(ui, nrect.right() + gap * 0.5);
-                ui.add_space(gap);
-            }
 
             // 右列：知识之树（常驻）/ AI 卡（选中后由 overlay 滑入覆盖）
             let (right_rect, _) = ui.allocate_exact_size(egui::vec2(right_w, avail_h), sense);
@@ -1239,7 +1426,7 @@ impl State {
             ui.add_space(2.0);
             ui.label(RichText::new("拾语").size(16.5).strong().color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("v0.6 · 工作台").color(theme::muted()).size(11.0));
+                ui.label(RichText::new("v0.6 · 工作台").color(theme::muted()).size(12.0));
             });
         });
         ui.add_space(6.0);
@@ -1254,8 +1441,8 @@ impl State {
             let half = ((ui.available_width() - 8.0) / 2.0).max(120.0);
             let mut mk = |txt: &str| {
                 ui.add_sized(
-                    egui::vec2(half, 38.0),
-                    egui::Button::new(RichText::new(txt).size(12.5).strong().color(theme::muted()))
+                    egui::vec2(half, 40.0),
+                    egui::Button::new(RichText::new(txt).size(14.0).strong().color(theme::muted()))
                         .fill(theme::card_color())
                         .stroke(Stroke::new(1.0, theme::border())),
                 )
@@ -1265,7 +1452,7 @@ impl State {
                 self.open_settings = true;
             }
             if mk("🎛 AI 设置") {
-                self.open_settings = true;
+                self.open_ai_settings = true;
             }
         });
         ui.add_space(4.0);
@@ -1273,7 +1460,7 @@ impl State {
 
     fn sec_label(ui: &mut egui::Ui, text: &str) {
         ui.add_space(8.0);
-        ui.label(RichText::new(text).size(11.0).strong().color(theme::muted()));
+        ui.label(RichText::new(text).size(12.5).strong().color(theme::muted()));
         ui.add_space(6.0);
     }
 
@@ -1459,9 +1646,9 @@ impl State {
                 _ => ("排队中".to_string(), theme::muted()),
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(12.5).strong().color(theme::text()));
+                ui.label(RichText::new(title).size(13.0).strong().color(theme::text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(st).color(color).size(10.5).strong());
+                    ui.label(RichText::new(st).color(color).size(11.0).strong());
                 });
             });
             let frac = if j.status == "done" { 1.0 } else { j.progress.clamp(0.0, 1.0) };
@@ -1587,9 +1774,7 @@ impl State {
             return;
         }
 
-        self.card_toolbar(ui);
-        ui.add_space(8.0);
-
+        // 顶部 header（标题/搜索/动作/筛选）已在 split() 的 mid_header 渲染，此处仅卡片网格。
         let filtered = filter_notes(&self.notes, &self.search, &self.filter);
         if filtered.is_empty() {
             ui.label(RichText::new("没有符合条件的笔记。").color(theme::muted()));
@@ -1624,79 +1809,108 @@ impl State {
         }
     }
 
-    fn card_toolbar(&mut self, ui: &mut egui::Ui) {
-        // 标题：知识库（27px 居中）
+    /// 中栏顶部工具栏（固定 header，不随卡片滚动）：
+    /// 第 1 行：知识库（27px 居中）｜第 2 行：搜索框(居中) + 右侧动作区(重新生成/导出/发布/删除)｜第 3 行：筛选胶囊 + 「共 N 条记录」。
+    fn mid_header(&mut self, ui: &mut egui::Ui, w: f32) {
+        let body_w = ui.available_width();
+
+        // 第 1 行：标题
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("知识库").size(27.0).strong().color(theme::text()));
         });
-        ui.add_space(10.0);
-        // 搜索框（640px 居中，浅灰圆角 + 放大镜线稿）
-        let w = ui.available_width();
-        let box_w = w.min(640.0);
-        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-            let mut resp = ui.add_sized(
-                egui::vec2(box_w, 38.0),
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("搜索标题 / 来源 / 平台…"),
-            );
-            // 放大镜线稿
-            let r = resp.rect;
-            let p = ui.painter();
-            let cx = r.left() + 16.0;
-            let cy = r.center().y;
-            p.circle_stroke(egui::pos2(cx, cy), 5.0, Stroke::new(1.6, theme::faint()));
-            p.line_segment(
-                [egui::pos2(cx + 4.0, cy + 4.0), egui::pos2(cx + 8.0, cy + 8.0)],
-                Stroke::new(1.6, theme::faint()),
-            );
-            // 让文本框文字右移，避免盖住放大镜
-            let _ = &mut resp;
-        });
-        ui.add_space(12.0);
-        // 筛选 chips（居中）：全部/系列/单视频/书
-        let (all, series, single) = counts_by_kind(&self.notes);
-        let book = self.notes.iter().filter(|n| n.kind == "book").count();
-        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-            ui.horizontal(|ui| {
-                let mut cur = self.filter.clone();
-                if filter_chip(ui, &format!("全部 {all}"), self.filter == "all").clicked() {
-                    cur = "all".into();
-                }
-                if filter_chip(ui, &format!("系列 {series}"), self.filter == "series").clicked() {
-                    cur = "series".into();
-                }
-                if filter_chip(ui, &format!("单视频 {single}"), self.filter == "single").clicked() {
-                    cur = "single".into();
-                }
-                if filter_chip(ui, &format!("书 {book}"), self.filter == "book").clicked() {
-                    cur = "book".into();
-                }
-                self.filter = cur;
+        ui.add_space(8.0);
+
+        // 第 2 行：搜索框(居中, 上限 640) + 右侧动作区（窄宽降级为纯图标，宽 1240+ 才带文字）。
+        // 动作区仅选中笔记（detail_open 且有 active）时启用。
+        let detail = self.active.clone();
+        let has_sel = self.detail_open && detail.is_some();
+        let mut do_regenerate = false;
+        let mut do_export = false;
+        let mut do_publish = false;
+        let mut do_delete = false;
+        let selected_id = has_sel.then(|| detail.as_ref().map(|d| d.entry.id.clone())).flatten();
+
+        let wide = body_w >= 1000.0;
+        let actions_w = if wide { 300.0 } else { 122.0 };
+        ui.horizontal(|ui| {
+            let avail = (body_w - actions_w - 8.0).max(100.0);
+            let box_w = avail.min(640.0);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.add_sized(
+                    egui::vec2(box_w, 38.0),
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("搜索标题 / 来源 / 平台…"),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                do_delete = tool_action(ui, "🗑", "删除", has_sel, theme::danger(), wide);
+                do_publish = tool_action(ui, "📤", "发布飞书", has_sel, theme::muted(), wide);
+                do_export = tool_action(ui, "⬇", "导出 MD", has_sel, theme::muted(), wide);
+                do_regenerate = tool_action(ui, "↻", "重新生成", has_sel, theme::muted(), wide);
             });
         });
         ui.add_space(10.0);
-        // meta-line：共 N 条记录（居中，原型样式；重载入口弱化为右上角小图标）
+
+        // 第 3 行：筛选胶囊（全部/系列/单视频/书）+ 右侧「共 N 条记录」（胶囊足够时靠右）
+        let (all, series, single) = counts_by_kind(&self.notes);
+        let book = self.notes.iter().filter(|n| n.kind == "book").count();
+        let total = self.notes.len();
         ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() - 80.0) / 2.0);
-            ui.label(
-                RichText::new(format!("共 {} 条记录", self.notes.len()))
-                    .color(theme::muted())
-                    .size(11.5),
-            );
-            if self.notes_loading {
-                ui.spinner();
+            let mut cur = self.filter.clone();
+            if filter_chip(ui, &format!("全部 {all}"), self.filter == "all").clicked() {
+                cur = "all".into();
             }
+            if filter_chip(ui, &format!("系列 {series}"), self.filter == "series").clicked() {
+                cur = "series".into();
+            }
+            if filter_chip(ui, &format!("单视频 {single}"), self.filter == "single").clicked() {
+                cur = "single".into();
+            }
+            if filter_chip(ui, &format!("书 {book}"), self.filter == "book").clicked() {
+                cur = "book".into();
+            }
+            self.filter = cur;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("重载")
-                    .on_hover_text("重新加载卡片墙")
-                    .clicked()
-                {
-                    self.reload_notes();
+                if self.notes_loading {
+                    ui.spinner();
                 }
+                ui.label(
+                    RichText::new(format!("共 {total} 条记录"))
+                        .color(theme::muted())
+                        .size(12.5),
+                );
             });
         });
         ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // ---- 动作处理 ----
+        let sel_title = detail
+            .as_ref()
+            .map(|d| d.entry.title.clone())
+            .unwrap_or_default();
+        if do_export {
+            if let Some(id) = &selected_id {
+                self.action = Some(WbAction::Export(id.clone(), sel_title.clone()));
+            }
+        }
+        if do_publish {
+            if let Some(id) = &selected_id {
+                self.action = Some(WbAction::Publish(id.clone(), sel_title.clone()));
+            }
+        }
+        if do_regenerate {
+            if self.active.is_some() {
+                self.regen_active();
+            }
+        }
+        if do_delete {
+            if let Some(id) = &selected_id {
+                self.confirm_delete_id = Some(id.clone());
+            }
+        }
+        let _ = w;
     }
 
     fn note_card(&mut self, ui: &mut egui::Ui, n: &NoteCard, card_w: f32) {
@@ -1798,7 +2012,7 @@ impl State {
     }
 
     fn detail_content(&mut self, ui: &mut egui::Ui, w: f32) {
-        // 顶部：标题 + 操作按钮（重新生成/删除/关闭）+ 元信息
+        // 顶部：标题 + 关闭按钮（重新生成/导出/发布/删除已移到中栏顶部工具栏）
         ui.horizontal_top(|ui| {
             ui.set_width(w);
             let title = self
@@ -1806,7 +2020,7 @@ impl State {
                 .as_ref()
                 .map(|d| d.entry.title.clone())
                 .unwrap_or_else(|| "加载中…".to_string());
-            let btn_w = 150.0f32;
+            let btn_w = 40.0f32;
             ui.vertical(|ui| {
                 ui.set_width((w - btn_w - 8.0).max(120.0));
                 ui.add(
@@ -1817,12 +2031,6 @@ impl State {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 if ui.button("✕").on_hover_text("关闭").clicked() {
                     self.close_detail();
-                }
-                if ui.button("🗑 删除").on_hover_text("删除（正式版二次确认）").clicked() {
-                    // 原型占位：不做删除
-                }
-                if ui.button("↻ 重新生成").on_hover_text("重新生成 AI 概况").clicked() {
-                    // 原型占位：重新请求 AI 概况
                 }
             });
         });
@@ -1875,11 +2083,10 @@ impl State {
                 if !ov.pages.is_empty() {
                     egui::ScrollArea::vertical()
                         .id_salt("wb_pagepills")
-                        .max_height(112.0)
+                        .max_height(96.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(w - 34.0);
-                            // 窄面板下逐行排布，避免横向换行溢出成竖排小异常
                             for p in &ov.pages {
                                 let current = p.note_id == d.entry.id;
                                 let pn = p.page.as_deref().unwrap_or("").to_string();
@@ -1903,21 +2110,29 @@ impl State {
         ui.separator();
         ui.add_space(6.0);
 
-        // 文档流（滚动，填充剩余高度）
-        let doc_resp = egui::ScrollArea::vertical()
-            .id_salt("wb_doc")
+        // Tabs：总览 / 思维导图 / 全文
+        let tabs = ["总览", "思维导图", "全文"];
+        ui.horizontal(|ui| {
+            for (i, t) in tabs.iter().enumerate() {
+                if detail_tab(ui, t, self.detail_tab == i).clicked() {
+                    self.detail_tab = i;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // Tab 内容（滚动，填充剩余高度）
+        egui::ScrollArea::vertical()
+            .id_salt("wb_detail_tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(w - 34.0);
-                if d.doc.is_empty() {
-                    ui.weak("暂无文档流。");
-                    return;
-                }
-                for b in &d.doc {
-                    self.doc_block(ui, b, d.entry.duration());
+                match self.detail_tab {
+                    1 => self.tab_mindmap(ui, &d),
+                    2 => self.tab_fulltext(ui, &d),
+                    _ => self.tab_overview(ui, &d),
                 }
             });
-        let _ = doc_resp;
     }
 
     // 占位视频预览条
@@ -2060,6 +2275,7 @@ impl State {
         });
     }
 
+    /// 左栏「一键提交」：先调 cost-estimate 估算，弹成本确认窗，确认后才真正提交。
     fn wf_submit(&mut self) {
         let (url, title, bvid, pages): (String, String, String, Vec<serde_json::Value>) =
             match &self.wf_resolve {
@@ -2080,9 +2296,53 @@ impl State {
         if pages.is_empty() || self.wf_submitting {
             return;
         }
+        // 收集已勾选分P的时长
+        let mut durations: Vec<f64> = Vec::new();
+        if let Some(r) = &self.wf_resolve {
+            for (i, p) in r.pages.iter().enumerate() {
+                if self.wf_pages_checked.get(i).copied().unwrap_or(true) {
+                    durations.push(p.duration as f64);
+                }
+            }
+        }
+        let snapshot = WbCostConfirm {
+            url,
+            title,
+            bvid,
+            pages,
+            est: serde_json::Value::Null,
+        };
+        let cfg = Config::load();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut obj = serde_json::Map::new();
+            obj.insert("durations".into(), serde_json::Value::Array(
+                durations.into_iter().map(|d| serde_json::json!(d)).collect()));
+            obj.insert("vision".into(), if cfg.vision == Some(true) || cfg.vision.is_none() { serde_json::json!(true) } else { serde_json::json!(false) });
+            fill_api_config(&mut obj, &cfg);
+            let payload = serde_json::Value::Object(obj);
+            let est = http
+                .post_json("/api/jobs/cost-estimate", &payload)
+                .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).map_err(|e| e.to_string()))
+                .map(|v| v.get("est").cloned().unwrap_or(v))
+                .unwrap_or(serde_json::json!({"cny": 0.0}));
+            let _ = tx.send(WbEvent::CostEstimated(snapshot, est));
+        });
+    }
+
+    /// 用户已确认成本 → 真正提交批量任务。
+    fn wf_submit_confirm(&mut self, cc: WbCostConfirm) {
+        if self.wf_submitting {
+            return;
+        }
         self.wf_submitting = true;
         self.wf_batch_error = None;
-        self.wf_batch_title = title.clone();
+        self.wf_batch_title = cc.title.clone();
+        let url = cc.url;
+        let title = cc.title;
+        let bvid = cc.bvid;
+        let pages = cc.pages;
         let cfg = Config::load();
         let http = self.http.clone();
         let tx = self.tx.clone();
@@ -2151,7 +2411,7 @@ fn wf_page_rows(ui: &mut egui::Ui, pages: &[Page], checked: &[bool]) -> Option<(
                     let title: String = name.chars().take(20).collect();
                     ui.label(
                         RichText::new(format!("P{} {title}", p.index))
-                            .size(12.5)
+                            .size(13.0)
                             .strong()
                             .color(if c { theme::text() } else { theme::muted() }),
                     );
@@ -2161,7 +2421,7 @@ fn wf_page_rows(ui: &mut egui::Ui, pages: &[Page], checked: &[bool]) -> Option<(
                         format!("{dur}s")
                     };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(d).color(theme::muted()).size(11.0));
+                        ui.label(RichText::new(d).color(theme::muted()).size(11.5));
                     });
                     if cb.changed() {
                         changed = Some((i, c));
@@ -2469,6 +2729,7 @@ fn card_tag(ui: &mut egui::Ui, text: &str) {
 }
 
 /// 把图片纹理覆盖缩放进 (w,h)：超尺寸裁切、不足居中。
+#[allow(dead_code)]
 fn draw_img_cover(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect) {
     let sz = tex.size_vec2();
     if sz.x <= 0.0 || sz.y <= 0.0 {
@@ -2502,6 +2763,43 @@ fn draw_img_fit(ui: &mut egui::Ui, tex: &egui::TextureHandle, w: f32, h: f32) {
 }
 
 /// 筛选 chip（可点）：未选=白底描边+灰字；选中=紫底白字。
+/// 顶部工具栏浅色描边小按钮（宽窗口显示 icon+文字；窄窗口仅图标并收进悬停提示）。
+fn tool_action(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool, color: Color32, wide: bool) -> bool {
+    let text = if wide {
+        RichText::new(format!("{icon} {label}")).size(12.5).color(color)
+    } else {
+        RichText::new(icon).size(13.0).color(color)
+    };
+    let w = if wide { 74.0 } else { 26.0 };
+    let click = ui.add_enabled(
+        enabled,
+        egui::Button::new(text)
+            .frame(false)
+            .min_size(egui::vec2(w, 30.0)),
+    );
+    click.on_hover_text(label).clicked()
+}
+
+/// 详情面板 tab（未选=文字灰；选中=紫底白字胶囊）。
+fn detail_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    let (fill, txt) = if selected {
+        (theme::accent(), Color32::WHITE)
+    } else {
+        (Color32::TRANSPARENT, theme::muted())
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(txt).size(12.5).strong());
+        })
+        .response
+        .interact(egui::Sense::click())
+}
+
+/// 顶部工具栏浅色描边小按钮。
+
 fn filter_chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let (fill, stroke, txt_color) = if selected {
         (theme::accent(), Stroke::new(1.0, theme::accent()), Color32::WHITE)

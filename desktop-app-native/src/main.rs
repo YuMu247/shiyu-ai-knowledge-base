@@ -25,9 +25,18 @@ fn main() -> eframe::Result {
         Arc::new(eframe::icon_data::from_png_bytes(png).expect("icon_256.png 解码失败"))
     };
 
+    // 调试窗口尺寸（SHIYU_WINDOW="WxH"），默认 1100×740；供截图验证 1920×1080 等。
+    let inner = std::env::var("SHIYU_WINDOW")
+        .ok()
+        .and_then(|s| {
+            let (a, b) = s.split_once('x')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .unwrap_or((1100.0, 740.0));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 740.0])
+            .with_inner_size([inner.0, inner.1])
             .with_min_inner_size([860.0, 560.0])
             .with_title("拾语")
             // 去掉系统标题栏，自绘一体化标题栏（☰ + 应用名 + 最小化/最大化/关闭）

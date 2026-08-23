@@ -20,6 +20,7 @@ pub struct HistoryEntry {
 }
 
 /// 打开一条历史记录后载入内存的完整内容。
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct HistoryDetail {
     pub entry: HistoryEntry,
@@ -149,6 +150,7 @@ fn sort_desc(entries: &mut Vec<HistoryEntry>) {
 }
 
 /// 从文件名 stem 解析序号（frame_2 → 2），解析失败排到最后。
+#[allow(dead_code)]
 fn frame_index(p: &Path) -> u32 {
     p.file_stem()
         .and_then(|s| s.to_str())
@@ -295,6 +297,7 @@ impl HistoryStore {
     }
 
     /// 置顶 / 取消置顶一条记录，并落盘。
+    #[allow(dead_code)]
     pub fn set_pin(&mut self, id: &str, pinned: bool) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
             e.pinned = pinned;
@@ -357,6 +360,7 @@ impl HistoryStore {
 
 /// 后台写一条历史：写 md/srt/structured/meta + 下载关键帧到本地目录，返回条目。
 /// 不直接改 index——由调用方拿到条目后 insert（对账可在下次启动兜底）。
+#[allow(dead_code)]
 pub fn write_history_job(
     root: &Path,
     id: &str,
@@ -408,6 +412,7 @@ pub fn write_history_job(
 }
 
 /// 打开历史详情：读 meta / structured / result.md / result.srt / 关键帧本地路径。
+#[allow(dead_code)]
 pub fn load_history_detail(root: &Path, id: &str) -> Option<HistoryDetail> {
     let dir = root.join(id);
     if !dir.is_dir() {

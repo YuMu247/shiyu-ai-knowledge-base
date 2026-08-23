@@ -1,4 +1,5 @@
 //! 总结风格预设：内置若干风格（提示词 + PDF 主题 + 预览样本），供设置页选择。
+#![allow(dead_code)]
 //!
 //! 每个预设的 `prompt` 会写入 config.style_prompt（由后端 prepend 到 AI 系统提示词前），
 //! `theme` 是 PDF 导出的卡片主题 id（cute/cool/fresh/warm/minimal），

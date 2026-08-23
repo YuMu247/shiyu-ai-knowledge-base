@@ -3,6 +3,7 @@
 //!
 //! 当前调色板存于 thread_local（UI 单线程，安全），helper 函数内部读取，
 //! 因此调用方签名不变。`apply()` 把调色板写入 egui 全局样式。
+#![allow(dead_code)]
 
 use std::cell::RefCell;
 
