@@ -199,6 +199,18 @@ def _card(e: dict, root: str) -> dict:
 def list_notes():
     root = _history_root()
     notes = [_card(e, root) for e in _entries()]
+    # 卡片墙去重：同一系列同一分P（或同 title+platform）存在多条重复笔记（历史重跑）时，
+    # 只保留最新一条（_entries 已按 created_at 倒序）；非系列按 id 天然唯一。
+    dedup: dict[str, dict] = {}
+    for n in notes:
+        s = n.get("series") or {}
+        if s.get("id"):
+            key = f"s:{s['id']}:{s.get('page') or ''}"
+        else:
+            key = f"n:{n['id']}"
+        if key not in dedup:
+            dedup[key] = n
+    notes = list(dedup.values())
     return {"ok": True, "notes": notes}
 
 
@@ -291,7 +303,17 @@ def series_overview(sid: str):
     members = [c for c in cards if (c.get("series") or {}).get("id") == sid]
     if not members:
         raise HTTPException(404, "系列不存在")
-    total = int((members[0]["series"] or {}).get("total") or len(members))
+    # 分P去重：同系列同分P存在多条重复笔记（历史重跑）时按 page 只取最新一条
+    seen_pages: set[str] = set()
+    unique_members = []
+    for c in members:
+        key = str(c["series"].get("page") or c["id"])
+        if key in seen_pages:
+            continue
+        seen_pages.add(key)
+        unique_members.append(c)
+    members = unique_members
+    total = max(int((members[0]["series"] or {}).get("total") or len(members)), len(members))
     pages = []
     for c in sorted(members, key=lambda x: int(x["series"].get("page") or 0)):
         pages.append({
