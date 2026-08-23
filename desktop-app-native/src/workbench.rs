@@ -1812,7 +1812,7 @@ impl State {
     /// 中栏顶部工具栏（固定 header，不随卡片滚动）：
     /// 第 1 行：知识库（27px 居中）｜第 2 行：搜索框(居中) + 右侧动作区(重新生成/导出/发布/删除)｜第 3 行：筛选胶囊 + 「共 N 条记录」。
     fn mid_header(&mut self, ui: &mut egui::Ui, w: f32) {
-        let body_w = ui.available_width();
+        let body_w = w.max(120.0);
 
         // 第 1 行：标题
         ui.vertical_centered(|ui| {
@@ -1830,18 +1830,21 @@ impl State {
         let mut do_delete = false;
         let selected_id = has_sel.then(|| detail.as_ref().map(|d| d.entry.id.clone())).flatten();
 
-        let wide = body_w >= 1000.0;
-        let actions_w = if wide { 300.0 } else { 122.0 };
+        let wide = body_w >= 900.0;
+        let actions_w = if wide { 300.0 } else { 124.0 };
+        let gap = 8.0;
+        let avail = (body_w - actions_w - gap).max(100.0);
+        let box_w = avail.min(640.0);
+        // 搜索框在「剩余空间」内居中（避免与右侧动作区重叠/溢出中栏）
         ui.horizontal(|ui| {
-            let avail = (body_w - actions_w - 8.0).max(100.0);
-            let box_w = avail.min(640.0);
-            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.add_sized(
-                    egui::vec2(box_w, 38.0),
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("搜索标题 / 来源 / 平台…"),
-                );
-            });
+            let lead = ((body_w - box_w - actions_w - gap) / 2.0).max(0.0);
+            ui.add_space(lead);
+            ui.add_sized(
+                egui::vec2(box_w, 38.0),
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("搜索标题 / 来源 / 平台…"),
+            );
+            ui.add_space(gap);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 do_delete = tool_action(ui, "🗑", "删除", has_sel, theme::danger(), wide);
                 do_publish = tool_action(ui, "📤", "发布飞书", has_sel, theme::muted(), wide);
@@ -2078,16 +2081,25 @@ impl State {
         };
 
         // 分P条（仅系列）：压入一个限高滚动区，大量分P不把面板正文顶出视口。
+        // 去重：同 P 存在多条重复笔记（历史重跑）时按 page 只显示一次（取第一条第记录）。
         if d.entry.kind == "series" {
             if let Some(ov) = self.series.clone() {
-                if !ov.pages.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                let mut unique: Vec<_> = Vec::new();
+                for p in &ov.pages {
+                    let key = p.page.clone().unwrap_or_else(|| p.note_id.clone());
+                    if seen.insert(key) {
+                        unique.push(p.clone());
+                    }
+                }
+                if !unique.is_empty() {
                     egui::ScrollArea::vertical()
                         .id_salt("wb_pagepills")
                         .max_height(96.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(w - 34.0);
-                            for p in &ov.pages {
+                            for p in &unique {
                                 let current = p.note_id == d.entry.id;
                                 let pn = p.page.as_deref().unwrap_or("").to_string();
                                 let pt: String = p.page_title.chars().take(16).collect();
