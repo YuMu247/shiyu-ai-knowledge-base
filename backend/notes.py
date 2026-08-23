@@ -217,10 +217,21 @@ def list_notes():
 # ---------------- 详情 ----------------
 
 def _doc_flow(md: str) -> list[dict]:
-    """人读层 markdown → 文档流块（type: heading/para/bullet/code；time 可跳转视频）。"""
+    """人读层 markdown → 文档流块（type: heading/para/bullet/code；time 可跳转视频）。
+
+    跳过文首 YAML front-matter 区域（第一对 --- 之间），避免 title:/source: 等
+    元数据行被当成正文段落渲染。
+    """
     blocks = []
     in_code = False
-    for raw in md.splitlines():
+    lines = md.splitlines()
+    start = 0
+    if lines and lines[0].strip() == "---":
+        for i, l in enumerate(lines[1:], 1):
+            if l.strip() == "---":
+                start = i + 1
+                break
+    for raw in lines[start:]:
         s = raw.strip()
         if not s:
             continue
