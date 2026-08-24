@@ -140,6 +140,8 @@ pub struct VideoLensApp {
     http: Http,
     /// 单屏工作台视图（v0.6）。
     wb: crate::workbench::State,
+    /// 应用内视频播放器（wry WebView2 叠加到 vpbar 预览条）。
+    video_player: crate::video_player::VideoPlayer,
     backend_status: BackendStatus,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
@@ -185,6 +187,7 @@ impl VideoLensApp {
             backend,
             http: http.clone(),
             wb: crate::workbench::State::new(http),
+            video_player: crate::video_player::VideoPlayer::new(),
             backend_status: BackendStatus::Starting,
             tx,
             rx,
@@ -244,10 +247,13 @@ impl VideoLensApp {
         let text = egui::Color32::from_rgb(0x14, 0x18, 0x24);
         let muted = egui::Color32::from_rgb(0x5A, 0x64, 0x78);
 
+        // 先铺标题栏底色，再绘制内容/按钮，避免底色覆盖窗口按钮。
+        ui.painter().rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, bg);
+
         ui.horizontal(|ui| {
             // 应用名（浅色标题栏）
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("拾语").size(15.0).strong().color(text));
+            ui.label(egui::RichText::new("拾语").size(20.5).strong().color(text));
 
             // 后端状态：色点 + 短标签
             ui.add_space(6.0);
@@ -283,8 +289,6 @@ impl VideoLensApp {
                 }
             });
         });
-        // 标题栏底色（铺满）
-        ui.painter().rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, bg);
     }
 
     /// 顶部内联 toast（提示保存/发布/删除结果，自动过期）。
@@ -764,6 +768,13 @@ impl VideoLensApp {
         if let Some(action) = self.wb.take_action() {
             match action {
                 WbAction::Delete(id) => self.delete_history(&id),
+                WbAction::DeleteMany(ids) => {
+                    for id in &ids {
+                        self.history.remove(id);
+                    }
+                    self.wb.reload_notes();
+                    self.toast = Some((format!("已删除 {} 条笔记", ids.len()), Instant::now() + Duration::from_secs(3)));
+                }
                 WbAction::Export(id, title) => self.download_history_file(&id, &title, "md"),
                 WbAction::Publish(id, title) => {
                     let md = self.note_markdown(&id);
@@ -829,7 +840,7 @@ impl VideoLensApp {
 }
 
 impl eframe::App for VideoLensApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.drain_events();
         self.collect_screenshots(ui.ctx());
         self.debug_auto(ui.ctx());
@@ -862,15 +873,32 @@ impl eframe::App for VideoLensApp {
             .show(ui, |ui| self.title_bar(ui));
 
         // 中央＝工作台，占满窗口剩余区域。
-        let frame = egui::Frame::new()
+        let panel = egui::Frame::new()
             .fill(crate::workbench::WB_BG)
             .inner_margin(egui::Margin::ZERO);
         egui::CentralPanel::default()
-            .frame(frame)
+            .frame(panel)
             .show(ui, |ui| {
                 self.toast_inline(ui);
                 self.workbench_view(ui);
             });
+
+        // 应用内视频播放器：按工作台上报的 vpbar rect 定位 WebView2 子窗口（跟随窗口 resize）。
+        // 仅在图片内容存在、后端就绪时创建/更新；否则隐藏。
+        if self.backend_status == BackendStatus::Ready {
+            let ppp = ui.ctx().pixels_per_point();
+            if let Some(ov) = self.wb.video_overlay() {
+                self.video_player.update(frame, &ov, ppp, self.http.base());
+            } else {
+                self.video_player.hide();
+            }
+        } else {
+            self.video_player.hide();
+        }
+        // 播放器日志（webview 创建 / bounds / seek）→ stderr，便于截图时控制台确认。
+        for l in self.video_player.log.drain(..) {
+            eprintln!("[video] {l}");
+        }
 
         // 弹窗（覆盖层）
         if self.settings_open {
@@ -910,21 +938,27 @@ fn poll_health(http: Http, tx: Sender<UiEvent>) {
 
 /// 顶部浅色标题栏按钮：透明底、hover 出浅灰圆角底；danger 时 hover 变红。
 fn titlebar_button(ui: &mut egui::Ui, glyph: &str, hover_text: &str, danger: bool, bg: egui::Color32, text: egui::Color32) -> bool {
-    let draw_bg = if danger {
-        egui::Color32::from_rgb(0xE8, 0x1B, 0x1B)
-    } else {
-        egui::Color32::from_rgb(0xE7, 0xE9, 0xEF)
-    };
     let desired = egui::vec2(38.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-    let (fill, fg) = if resp.hovered() {
-        (draw_bg, if danger { egui::Color32::WHITE } else { text })
+    // 始终铺一张浅色卡片底 + 描边，避免与顶部背景同色而"看不见"。
+    let base = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    let hover_bg = if danger {
+        egui::Color32::from_rgb(0xE8, 0x1B, 0x1B)
     } else {
-        (egui::Color32::TRANSPARENT, text)
+        egui::Color32::from_rgb(0xEC, 0xEF, 0xF4)
     };
-    if fill != egui::Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), fill);
-    }
+    let (fill, fg) = if resp.hovered() {
+        (hover_bg, if danger { egui::Color32::WHITE } else { text })
+    } else {
+        (base, text)
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(7), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xDD, 0xE1, 0xE9)),
+        egui::StrokeKind::Inside,
+    );
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,

@@ -17,14 +17,15 @@
 import json
 import os
 import re
+import threading
 import time
 
 import httpx
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from . import cost_est
+from . import config, cost_est
 
 router = APIRouter(prefix="/api")
 
@@ -207,7 +208,8 @@ def list_notes():
         if s.get("id"):
             key = f"s:{s['id']}:{s.get('page') or ''}"
         else:
-            key = f"n:{n['id']}"
+            dur = n.get("duration_sec") or 0
+            key = f"n:{n.get('title','')}:{n.get('platform','')}:{dur}"
         if key not in dedup:
             dedup[key] = n
     notes = list(dedup.values())
@@ -457,3 +459,236 @@ def ask_note(note_id: str, body: AskReq):
         "sources": sources,
         "cost": {"cny": round(cny, 4), "tokens": {"input": in_tok, "output": out_tok}, "peak": peak},
     }
+
+
+# ---------------- 应用内视频播放器：下载 + 播放端点 ----------------
+# 数据流：壳内嵌 WebView2 加载 /api/notes/{id}/player（同源），其 JS 轮询 /api/notes/{id}/video。
+#   - 缓存命中 → 直接返回 mp4（支持 HTTP Range，供 <video> 拖动）；
+#   - 未命中 → 后台线程用 yt_dlp 下载到 config.WORKSPACE/videos/<id>.mp4，返回 {status:downloading,progress}。
+
+_video_lock = threading.Lock()
+_video_downloading: dict[str, bool] = {}   # note_id -> 是否正在下载
+_video_progress: dict[str, float] = {}      # note_id -> 0..100（-1 = 失败）
+
+
+def _videos_dir() -> str:
+    d = os.path.join(config.WORKSPACE, "videos")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _video_path(note_id: str) -> str:
+    return os.path.join(_videos_dir(), f"{note_id}.mp4")
+
+
+def _canonical_source(note_dir: str) -> str | None:
+    """提取可下载的源 URL：B 站整理成标准 ?p=N 链接，其余原样。"""
+    meta = _read_json(os.path.join(note_dir, "meta.json")) or {}
+    md = _read_text(os.path.join(note_dir, "result.md"))
+    fm = _frontmatter(md, note_dir)
+    cands = []
+    for src in [meta.get("source"), fm.get("source"), fm.get("url"),
+                fm.get("video_url"), fm.get("link")]:
+        if src and str(src).strip().startswith("http"):
+            cands.append(str(src).strip())
+    if not cands:
+        return None
+    src = cands[0]
+    m = re.search(r"(BV[0-9A-Za-z]{10})", src)
+    if m:
+        bv = m.group(1)
+        page = str(fm.get("series_page")) if fm.get("series_page") else None
+        if not page:
+            pm = re.search(r"[?&]p=(\d+)", src)
+            page = pm.group(1) if pm else None
+        page = page or "1"
+        return f"https://www.bilibili.com/video/{bv}?p={page}"
+    return src
+
+
+def _download_video_bg(note_id: str, quality: int):
+    """后台线程：yt_dlp 下载 note 的源视频为 <id>.mp4。失败置 -1。"""
+    from yt_dlp import YoutubeDL
+    try:
+        d = _entry_dir(note_id)
+        url = _canonical_source(d)
+        if not url:
+            raise RuntimeError("未找到可下载的视频源地址")
+        dest = _video_path(note_id)
+        tmp_base = os.path.join(_videos_dir(), f"dl_{note_id}")
+
+        def hook(s):
+            st = s.get("status")
+            if st == "downloading":
+                total = s.get("total_bytes") or s.get("total_bytes_estimate") or 0
+                got = s.get("downloaded_bytes") or 0
+                pct = (got / total * 100) if total else 0.0
+                with _video_lock:
+                    _video_progress[note_id] = pct
+            elif st == "finished":
+                with _video_lock:
+                    _video_progress[note_id] = 100.0
+
+        opts = {
+            "format": f"bv*[height<={quality}]+ba/b[height<={quality}]",
+            "merge_output_format": "mp4",
+            "outtmpl": tmp_base + ".%(ext)s",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "ffmpeg_location": config.FFMPEG,
+            "retries": 3,
+            "fragment_retries": 3,
+            "socket_timeout": 30,
+            "file_access_retries": 3,
+            "extractor_retries": 3,
+            "progress_hooks": [hook],
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+                "Referer": "https://www.bilibili.com",
+            },
+        }
+        with YoutubeDL(opts) as ydl:
+            ydl.extract_info(url, download=True)
+        produced = None
+        for f in os.listdir(_videos_dir()):
+            if f.startswith(f"dl_{note_id}") and not f.endswith((".part", ".ytdl")):
+                produced = os.path.join(_videos_dir(), f)
+                break
+        if not produced or not os.path.isfile(produced):
+            raise RuntimeError("下载产物未找到")
+        os.replace(produced, dest)
+        with _video_lock:
+            _video_progress[note_id] = 100.0
+    except Exception as e:
+        print(f"[video] 下载 {note_id} 失败: {e}")
+        with _video_lock:
+            _video_progress[note_id] = -1
+    finally:
+        with _video_lock:
+            _video_downloading.pop(note_id, None)
+
+
+def _start_download(note_id: str, quality: int):
+    with _video_lock:
+        if _video_downloading.get(note_id):
+            return
+        _video_downloading[note_id] = True
+        _video_progress[note_id] = 0.0
+    threading.Thread(target=_download_video_bg, args=(note_id, quality), daemon=True).start()
+
+
+def _serve_video_file(path: str, request: Request):
+    """支持 HTTP Range 的 mp4 转发（<video> 拖动需要）。"""
+    file_size = os.path.getsize(path)
+    media = "video/mp4"
+    rh = request.headers.get("range")
+    if rh:
+        m = re.match(r"bytes=(\d*)-(\d*)", rh)
+        if m:
+            try:
+                start_s, end_s = m.group(1), m.group(2)
+                if start_s:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else file_size - 1
+                else:
+                    suffix = int(end_s)                     # -N 后缀
+                    start = max(0, file_size - suffix)
+                    end = file_size - 1
+            except ValueError:
+                start, end = 0, file_size - 1
+            start = max(0, min(start, file_size - 1))
+            end = max(start, min(end, file_size - 1))
+            if start > end or start >= file_size:
+                return Response(status_code=416, content="",
+                                headers={"Content-Range": f"bytes */{file_size}"})
+            length = end - start + 1
+
+            def iter_range():
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(1 << 20, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(
+                iter_range(), status_code=206, media_type=media,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(length),
+                },
+            )
+    return FileResponse(path, media_type=media, headers={"Accept-Ranges": "bytes"})
+
+
+@router.get("/notes/{note_id}/video")
+def note_video(note_id: str, request: Request, quality: int = 720):
+    """返回视频文件（就绪）或 {status:downloading,progress}（下载中）。"""
+    _entry_dir(note_id)  # 404 if 笔记不存在
+    path = _video_path(note_id)
+    if os.path.isfile(path):
+        return _serve_video_file(path, request)
+    _start_download(note_id, quality)
+    with _video_lock:
+        dl = _video_downloading.get(note_id, False)
+        pct = _video_progress.get(note_id, 0.0)
+    if not dl and pct < 0:
+        return JSONResponse({"ok": False, "status": "error", "message": "视频下载失败，请稍后重试"})
+    return JSONResponse({"ok": False, "status": "downloading", "progress": round(pct, 1)})
+
+
+_PLAYER_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:#0B101F;overflow:hidden;font-family:system-ui,"Microsoft YaHei",sans-serif}
+video{width:100%;height:100%;display:block;background:#000;object-fit:contain}
+#status{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;
+  color:#9CA3AF;background:#111827;pointer-events:none}
+#status.hidden{display:none}
+#status.err{color:#F87171}
+</style></head><body>
+<video id="v" controls muted playsinline></video>
+<div id="status">加载中…</div>
+<script>
+const VID=document.getElementById('v'), ST=document.getElementById('status');
+const U="/api/notes/__NOTE_ID__/video";
+function setStatus(t,err){ST.style.display='flex';ST.textContent=t;ST.classList.toggle('err',!!err);}
+function hideStatus(){ST.style.display='none';}
+async function load(){
+  for(let i=0;i<600;i++){
+    try{
+      const r=await fetch(U,{headers:{Range:'bytes=0-1'}});
+      const ct=(r.headers.get('content-type')||'');
+      if(r.status>=200&&r.status<300){
+        if(/video|octet|mpeg|mp4/i.test(ct)){
+          VID.src=U; hideStatus(); VID.load();
+          VID.muted=true; try{await VID.play();}catch(e){}
+          return;
+        }
+        const j=await r.json().catch(()=>null);
+        if(j&&j.status==='error'){ setStatus('视频下载失败 · 重试',true); return; }
+        if(j&&j.status==='downloading'){ setStatus('下载中 '+Math.round(j.progress||0)+'%'); await new Promise(s=>setTimeout(s,2000)); continue; }
+        if(j&&j.status==='ready'){ VID.src=U; hideStatus(); VID.load(); try{await VID.play();}catch(e){} return; }
+      }
+    }catch(e){}
+    await new Promise(s=>setTimeout(s,2000));
+  }
+  setStatus('加载超时',true);
+}
+let pendingSeek=null;
+VID.addEventListener('loadedmetadata',()=>{ if(pendingSeek!=null&&VID.duration){ VID.currentTime=Math.max(0,Math.min(pendingSeek,VID.duration)); pendingSeek=null; } });
+window.seekTo=function(sec){ if(!isFinite(sec))return; if(VID.duration){ VID.currentTime=Math.max(0,Math.min(sec,VID.duration)); } else { pendingSeek=sec; } };
+window.getTime=function(){ return VID.currentTime; };
+load();
+</script></body></html>"""
+
+
+@router.get("/notes/{note_id}/player")
+def note_player(note_id: str):
+    """应用内播放器页面（同源，供 WebView2 加载用）。"""
+    _entry_dir(note_id)
+    return HTMLResponse(_PLAYER_HTML.replace("__NOTE_ID__", note_id))

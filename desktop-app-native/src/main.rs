@@ -10,6 +10,7 @@ mod single_instance;
 mod state;
 mod styles;
 mod theme;
+mod video_player;
 mod workbench;
 
 fn main() -> eframe::Result {
