@@ -112,7 +112,7 @@ pub fn palette_from_config(cfg: &Config) -> Palette {
     if let Some(c) = cfg.bg_color.as_deref().and_then(parse_hex) {
         p = p.with_bg(c);
     }
-    p.bg_image = cfg.bg_image.is_some();
+    p.bg_image = cfg.bg_image.is_some() || cfg.bg_video.is_some();
     p
 }
 
@@ -156,7 +156,15 @@ pub fn accent() -> Color32 { cur().accent }
 pub fn accent_hover() -> Color32 { cur().accent_hover }
 pub fn accent_soft() -> Color32 { cur().accent_soft }
 pub fn accent_soft_active() -> Color32 { cur().accent_soft_active }
-pub fn bg() -> Color32 { cur().bg }
+pub fn bg() -> Color32 {
+    let p = cur();
+    if p.bg_image {
+        // 设置了背景图时让面板底半透明，透出底层背景图。
+        Color32::from_rgba_unmultiplied(p.bg.r(), p.bg.g(), p.bg.b(), 200)
+    } else {
+        p.bg
+    }
+}
 pub fn card_color() -> Color32 { cur().card }
 pub fn text() -> Color32 { cur().text }
 pub fn muted() -> Color32 { cur().muted }
@@ -199,7 +207,8 @@ fn visuals(p: Palette) -> egui::Visuals {
     };
     v.override_text_color = Some(p.text);
     v.weak_text_color = Some(p.muted);
-    v.selection.bg_fill = p.accent;
+    // 选中高亮用半透明主色：拖选复制时文字仍可读，不会整块发蓝看不清。
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 52);
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.hyperlink_color = p.accent;
     v.window_corner_radius = CornerRadius::same(12);

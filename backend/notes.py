@@ -14,9 +14,11 @@
   GET  /api/series/{sid}/overview      系列概览（分P状态 + 转化进度）
   GET  /api/notes/{id}/frames/{name}   关键帧图片（FileResponse）
 """
+import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 
@@ -216,7 +218,53 @@ def list_notes():
     return {"ok": True, "notes": notes}
 
 
-# ---------------- 详情 ----------------
+# ---------------- 背景视频（设置 → 循环帧背景） ----------------
+
+class BgVideoReq(BaseModel):
+    path: str
+
+
+@router.post("/bgvideo/import")
+def bgvideo_import(payload: BgVideoReq):
+    """本地视频 → 抽帧为循环背景帧序列（fps=12, 最长 15s, 宽 960）。
+
+    帧目录 data_dir()/bgvideo/<md5(path)>/frame_%03d.jpg；已存在直接返回（幂等）。
+    返回 {ok, count, fps, frames_dir}（frames_dir 为本地绝对路径，壳直接读文件）。
+    """
+    p = (payload.path or "").strip()
+    if not p or not os.path.isfile(p):
+        raise HTTPException(400, "视频文件不存在")
+    ext = os.path.splitext(p)[1].lower()
+    if ext not in (".mp4", ".webm", ".mov", ".mkv", ".avi"):
+        raise HTTPException(400, "不支持的视频格式")
+    h = hashlib.md5(p.encode("utf-8")).hexdigest()[:12]
+    frames_dir = os.path.join(_data_dir(), "bgvideo", h)
+    if not os.path.isdir(frames_dir):
+        try:
+            imageio_ffmpeg = import_imageio_ffmpeg()
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg = "ffmpeg"
+        os.makedirs(frames_dir, exist_ok=True)
+        out = os.path.join(frames_dir, "frame_%03d.jpg")
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+               "-i", p, "-t", "15", "-vf", "fps=12,scale=960:-2",
+               "-q:v", "4", out]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            _, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise HTTPException(500, "抽帧超时")
+        if proc.returncode != 0:
+            raise HTTPException(500, f"抽帧失败：{err.decode(errors='replace')[:200]}")
+    frames = sorted(f for f in os.listdir(frames_dir) if f.startswith("frame_"))
+    return {"ok": True, "count": len(frames), "fps": 12.0, "frames_dir": frames_dir}
+
+
+def import_imageio_ffmpeg():
+    import imageio_ffmpeg  # noqa: PLC0415
+    return imageio_ffmpeg
 
 def _doc_flow(md: str) -> list[dict]:
     """人读层 markdown → 文档流块（type: heading/para/bullet/code；time 可跳转视频）。
@@ -651,7 +699,7 @@ video{width:100%;height:100%;display:block;background:#000;object-fit:contain}
 #status.hidden{display:none}
 #status.err{color:#F87171}
 </style></head><body>
-<video id="v" controls muted playsinline></video>
+<video id="v" controls playsinline></video>
 <div id="status">加载中…</div>
 <script>
 const VID=document.getElementById('v'), ST=document.getElementById('status');
@@ -666,13 +714,12 @@ async function load(){
       if(r.status>=200&&r.status<300){
         if(/video|octet|mpeg|mp4/i.test(ct)){
           VID.src=U; hideStatus(); VID.load();
-          VID.muted=true; try{await VID.play();}catch(e){}
           return;
         }
         const j=await r.json().catch(()=>null);
         if(j&&j.status==='error'){ setStatus('视频下载失败 · 重试',true); return; }
         if(j&&j.status==='downloading'){ setStatus('下载中 '+Math.round(j.progress||0)+'%'); await new Promise(s=>setTimeout(s,2000)); continue; }
-        if(j&&j.status==='ready'){ VID.src=U; hideStatus(); VID.load(); try{await VID.play();}catch(e){} return; }
+        if(j&&j.status==='ready'){ VID.src=U; hideStatus(); VID.load(); return; }
       }
     }catch(e){}
     await new Promise(s=>setTimeout(s,2000));

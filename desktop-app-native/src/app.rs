@@ -133,6 +133,8 @@ enum UiEvent {
     Toast(String),
     /// 发布结果：(ok, 消息, 文档链接)。
     PublishResult(bool, String, Option<String>),
+    /// 背景视频抽帧结果：(帧数, fps, frames_dir)。
+    BgVideoImported(Result<(u32, f32, String), String>),
 }
 
 pub struct VideoLensApp {
@@ -156,6 +158,14 @@ pub struct VideoLensApp {
     // 弹窗开关
     settings_open: bool,
     ai_settings_open: bool,
+    // 背景图纹理（用户导入的本地图片，null/none 时无背景图）
+    bg_texture: Option<egui::TextureHandle>,
+    bg_texture_key: Option<String>,
+    // 背景视频（后端抽帧循环帧序列，本地直读帧文件）
+    bg_video_frames: Vec<egui::TextureHandle>,
+    bg_video_fps: f32,
+    bg_video_key: Option<String>,
+    bg_video_pending: Option<Result<(u32, f32, String), String>>,
     // 发布结果对话框：(ok, 消息, 文档链接)
     publish_result: Option<(bool, String, Option<String>)>,
     // 调试截图（SHIYU_SHOT / SHIYU_AUTOVIEW 环境变量触发，正常使用无感）
@@ -199,6 +209,12 @@ impl VideoLensApp {
             staged_config: None,
             settings_open: false,
             ai_settings_open: false,
+            bg_texture: None,
+            bg_texture_key: None,
+            bg_video_frames: Vec::new(),
+            bg_video_fps: 12.0,
+            bg_video_key: None,
+            bg_video_pending: None,
             publish_result: None,
             debug_start: Instant::now(),
             debug_loaded: false,
@@ -226,6 +242,7 @@ impl VideoLensApp {
                 UiEvent::PublishResult(ok, msg, url) => {
                     self.publish_result = Some((ok, msg, url));
                 }
+                UiEvent::BgVideoImported(r) => self.bg_video_pending = Some(r),
             }
         }
     }
@@ -315,6 +332,7 @@ impl VideoLensApp {
         let mut close = false;
         let mut save = false;
         let mut cleanup = false;
+        let mut warn: Option<String> = None;
 
         egui::Window::new("settings")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -385,6 +403,86 @@ impl VideoLensApp {
                             });
 
                             ui.add_space(6.0);
+                            ui.label(egui::RichText::new("背景图").color(theme::muted()));
+                            ui.horizontal(|ui| {
+                                let mut picked: Option<String> = None;
+                                if ui.button("导入图片/视频").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("图片/视频", &[
+                                            "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm", "mov",
+                                        ])
+                                        .pick_file()
+                                    {
+                                        picked = Some(p.to_string_lossy().into_owned());
+                                    }
+                                }
+                                if let Some(p) = picked.clone() {
+                                    let ext = std::path::Path::new(&p)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or("")
+                                        .to_lowercase();
+                                    if matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi") {
+                                        staged.bg_video = Some(p);
+                                    } else {
+                                        staged.bg_image = Some(p);
+                                    }
+                                }
+                                match &staged.bg_video {
+                                    Some(p) => {
+                                        let name = std::path::Path::new(p)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| p.clone());
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("视频：".to_string() + &name)
+                                                    .size(11.5)
+                                                    .color(theme::accent()),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if ui.button("清除视频").clicked() {
+                                            staged.bg_video = None;
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                if staged.bg_video.is_none() {
+                                    match &staged.bg_image {
+                                        Some(p) => {
+                                            let name = std::path::Path::new(p)
+                                                .file_name()
+                                                .map(|s| s.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| p.clone());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(name).size(11.5).color(theme::text()),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if ui.button("清除").clicked() {
+                                                staged.bg_image = None;
+                                            }
+                                        }
+                                        None => {
+                                            ui.label(egui::RichText::new("未设置").color(theme::muted()).size(11.5));
+                                        }
+                                    }
+                                }
+                                if let Some(p) = &picked {
+                                    let ok_video = matches!(std::path::Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi");
+                                    ui.label(
+                                        egui::RichText::new(if ok_video {
+                                            "导入后保存，稍候生效（视频循环背景）".to_string()
+                                        } else {
+                                            String::new()
+                                        })
+                                        .size(11.0)
+                                        .color(theme::muted()),
+                                    );
+                                }
+                            });
                             let mut z = staged.font_scale.clamp(0.6, 2.0);
                             if ui
                                 .add(egui::Slider::new(&mut z, 0.8..=1.5).step_by(0.05).text("字号缩放"))
@@ -412,6 +510,9 @@ impl VideoLensApp {
                 });
             });
 
+        if let Some(w) = warn {
+            self.toast = Some((w, Instant::now() + Duration::from_secs(3)));
+        }
         if close {
             self.settings_open = false;
             self.staged_config = None;
@@ -837,6 +938,112 @@ impl VideoLensApp {
             }
         }
     }
+
+    /// 配置里的背景图路径变化时，重新解码为纹理（供中央面板铺底）。
+    fn reload_bg_texture(&mut self, ctx: &egui::Context) {
+        let path = self.config.bg_image.clone();
+        if path == self.bg_texture_key {
+            return;
+        }
+        self.bg_texture_key = path.clone();
+        self.bg_texture = None;
+        if let Some(p) = path {
+            let t = p.trim();
+            if !t.is_empty() {
+                match image::open(t) {
+                    Ok(img) => {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        self.bg_texture =
+                            Some(ctx.load_texture("wb_bg", ci, egui::TextureOptions::LINEAR));
+                    }
+                    Err(e) => eprintln!("[bg] 背景图加载失败 {t}: {e}"),
+                }
+            }
+        }
+    }
+
+    /// 背景视频：配置路径变化 → 调后端 /api/bgvideo/import 抽帧，成功后载入帧纹理。
+    /// 帧文件在本地（frames_dir 绝对路径），后端只做一次性抽帧。
+    fn reload_bg_video(&mut self, ctx: &egui::Context) {
+        let path = self.config.bg_video.clone();
+        if path == self.bg_video_key && !self.bg_video_frames.is_empty() {
+            return;
+        }
+        self.bg_video_key = path.clone();
+        if let Some(p) = path {
+            let p2 = p.trim().to_string();
+            if !p2.is_empty() {
+                let http = self.http.clone();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("path".into(), p2.into());
+                    let r = http
+                        .post_json("/api/bgvideo/import", &serde_json::Value::Object(obj))
+                        .map(|b| {
+                            let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
+                            let count = v
+                                .get("count")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0) as u32;
+                            let fps = v.get("fps").and_then(|x| x.as_f64()).unwrap_or(12.0) as f32;
+                            let dir = v
+                                .get("frames_dir")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            (count, fps, dir)
+                        });
+                    let _ = tx.send(UiEvent::BgVideoImported(r));
+                });
+                return;
+            }
+        }
+        self.bg_video_frames.clear();
+    }
+
+    /// 后台抽帧结果 → 载入帧纹理序列（每帧一 TextureHandle）。
+    fn on_bg_video_imported(&mut self, ctx: &egui::Context, r: Result<(u32, f32, String), String>) {
+        match r {
+            Ok((count, fps, dir)) => {
+                if count == 0 || dir.is_empty() {
+                    self.toast = Some(("背景视频抽帧失败".into(), Instant::now() + Duration::from_secs(3)));
+                    return;
+                }
+                let mut frames = Vec::with_capacity(count as usize);
+                for i in 1..=count {
+                    let p = format!("{}/frame_{:03}.jpg", dir, i);
+                    match image::open(&p) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            frames.push(ctx.load_texture("wb_bgv", ci, egui::TextureOptions::LINEAR));
+                        }
+                        Err(e) => eprintln!("[bgv] 帧加载失败 {p}: {e}"),
+                    }
+                }
+                if frames.is_empty() {
+                    self.toast = Some(("背景视频帧加载失败".into(), Instant::now() + Duration::from_secs(3)));
+                    return;
+                }
+                self.bg_video_frames = frames;
+                self.bg_video_fps = fps.max(1.0);
+                self.toast = Some((
+                    format!("背景视频已启用（{count} 帧循环）"),
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            }
+            Err(e) => {
+                self.toast = Some((
+                    format!("背景视频导入失败：{e}"),
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            }
+        }
+    }
 }
 
 impl eframe::App for VideoLensApp {
@@ -844,16 +1051,18 @@ impl eframe::App for VideoLensApp {
         self.drain_events();
         self.collect_screenshots(ui.ctx());
         self.debug_auto(ui.ctx());
+        self.reload_bg_texture(ui.ctx());
+        if let Some(r) = self.bg_video_pending.take() {
+            self.on_bg_video_imported(ui.ctx(), r);
+        }
+        self.reload_bg_video(ui.ctx());
 
         // 主题 + 缩放：检测到配置变化时应用（首帧 palette=None 必然应用一次）。
-        // 单屏工作台始终浅色（与 workbench 统一），忽略深色切换。
+        // 尊重用户的深色开关 + 自定义主色/背景色，工作台各栏颜色统一走该调色板。
         let target = theme::palette_from_config(&self.config);
-        let light_target = theme::Palette::light()
-            .with_accent(target.accent)
-            .with_bg(crate::workbench::WB_BG);
-        if self.palette != Some(light_target) {
-            self.palette = Some(light_target);
-            theme::set_palette(light_target);
+        if self.palette != Some(target) {
+            self.palette = Some(target);
+            theme::set_palette(target);
             theme::apply(ui.ctx());
         }
         let z = self.config.font_scale.clamp(0.6, 2.0);
@@ -867,18 +1076,51 @@ impl eframe::App for VideoLensApp {
             .exact_size(42.0)
             .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(0xF5, 0xF6, 0xF8))
+                    .fill(theme::bg())
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| self.title_bar(ui));
 
         // 中央＝工作台，占满窗口剩余区域。
         let panel = egui::Frame::new()
-            .fill(crate::workbench::WB_BG)
+            .fill(theme::bg())
             .inner_margin(egui::Margin::ZERO);
         egui::CentralPanel::default()
             .frame(panel)
             .show(ui, |ui| {
+                // 背景：视频帧（循环）优先，其次背景图（cover 铺满），工作台各面板半透明露出。
+                let t = ui.ctx().input(|i| i.time);
+                let bg_tex: Option<egui::TextureHandle> = if !self.bg_video_frames.is_empty() {
+                    let n = self.bg_video_frames.len();
+                    let idx = ((t as f32 * self.bg_video_fps).floor() as usize) % n;
+                    Some(self.bg_video_frames[idx].clone())
+                } else {
+                    self.bg_texture.clone()
+                };
+                if let Some(tex) = bg_tex {
+                    let rect = ui.max_rect();
+                    let sz = tex.size_vec2();
+                    if sz.x > 0.0 && sz.y > 0.0 {
+                        let scale = (rect.width() / sz.x).max(rect.height() / sz.y);
+                        let disp = sz * scale;
+                        let img_rect = egui::Rect::from_center_size(rect.center(), disp);
+                        ui.painter().image(
+                            tex.id(),
+                            img_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        // 视频背景：加一层高透明度遮罩保证文字对比度（图片背景沿用旧逻辑）
+                        if !self.bg_video_frames.is_empty() {
+                            let mask = if theme::is_dark() {
+                                egui::Color32::from_rgba_unmultiplied(15, 17, 23, 238)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(245, 246, 250, 240)
+                            };
+                            ui.painter().rect_filled(ui.max_rect(), 0, mask);
+                        }
+                    }
+                }
                 self.toast_inline(ui);
                 self.workbench_view(ui);
             });

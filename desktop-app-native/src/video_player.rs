@@ -47,13 +47,21 @@ impl VideoPlayer {
         let url = format!("{base}/api/notes/{note_id}/player");
         match wry::WebViewBuilder::new()
             .with_url(&url)
-            .with_autoplay(true)
+            .with_autoplay(false)
             .build_as_child(frame)
         {
             Ok(wv) => {
+                // 两段式：先移到屏幕外 + 隐藏，等 update() 定位成功且矩形合法再显示，
+                // 避免 WebView 创建瞬间以默认位置（左上角）闪出黑块。
+                let _ = wv.set_visible(false);
+                let off = wry::Rect {
+                    position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(-10000, -10000)),
+                    size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(1, 1)),
+                };
+                let _ = wv.set_bounds(off);
                 self.webview = Some(wv);
                 self.note_id = note_id.to_string();
-                self.log.push(format!("wry WebView2 创建成功 -> {url}"));
+                self.log.push(format!("wry WebView2 创建成功(先隐藏) -> {url}"));
                 true
             }
             Err(e) => {
@@ -92,11 +100,21 @@ impl VideoPlayer {
         let mut errs: Vec<String> = Vec::new();
         let mut new_note: Option<String> = None;
         let mut seeked: Option<f32> = None;
+        let rect_ok = w > 8.0 && h > 8.0 && x.is_finite() && y.is_finite()
+            && x as i64 >= 0 && y as i64 >= 0;
         if let Some(wv) = &self.webview {
-            if let Err(e) = wv.set_bounds(bounds) {
-                errs.push(format!("set_bounds 失败: {e}"));
+            if rect_ok {
+                if let Err(e) = wv.set_bounds(bounds) {
+                    errs.push(format!("set_bounds 失败: {e}"));
+                    // 定位失败 → 保持隐藏（避免以旧/默认位置露出黑块）
+                    let _ = wv.set_visible(false);
+                } else {
+                    let _ = wv.set_visible(true);
+                }
+            } else {
+                // 矩形非法（详情滑出/布局未定）→ 隐藏
+                let _ = wv.set_visible(false);
             }
-            let _ = wv.set_visible(true);
             // 笔记切换 → 重新加载对应播放器页（后端 /player 同源，含该笔记视频源）。
             if self.note_id != ov.note_id {
                 let url = format!("{base}/api/notes/{}/player", ov.note_id);

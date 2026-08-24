@@ -58,6 +58,8 @@ pub struct Config {
     #[serde(default)] pub bg_color: Option<String>,    // "#RRGGBB"
     #[serde(default)] pub dark_mode: bool,
     #[serde(default)] pub bg_image: Option<String>,    // 本地图片路径
+    /// 背景视频（本地 mp4/webm/mov）路径；运行时由后端抽帧为循环帧序列。
+    #[serde(default)] pub bg_video: Option<String>,
     #[serde(default = "default_font_scale")] pub font_scale: f32,
     // 历史自动清理：Some(天数) 表示删除超过该天数的记录
     #[serde(default)] pub auto_delete_days: Option<u32>,
@@ -86,6 +88,7 @@ impl Default for Config {
             bg_color: None,
             dark_mode: false,
             bg_image: None,
+            bg_video: None,
             font_scale: 1.0,
             auto_delete_days: None,
             feishu_mode: String::new(),
