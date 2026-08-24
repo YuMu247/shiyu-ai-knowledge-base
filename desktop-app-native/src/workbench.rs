@@ -431,8 +431,6 @@ impl State {
             // 调试：SHIYU_TAB=mm → 打开后切到「思维导图」tab（截图验证完整树渲染）。
             if std::env::var("SHIYU_TAB").as_deref() == Ok("mm") {
                 self.detail_tab = 1;
-                // 调试：临时预选中一个主题节点，验证点击→详情说明框渲染（截图后移除）。
-                self.mid_mm_selected = Some(2);
             }
             // 调试：SHIYU_DEMO_ANSWER=1 → 注入一条 markdown 示例回答（验证加粗/来源胶囊渲染，不占 AI 额度）。
             if std::env::var("SHIYU_DEMO_ANSWER").as_deref() == Ok("1") {
@@ -3774,138 +3772,132 @@ fn draw_mindmap_diagram(ui: &mut egui::Ui, mm: &crate::http::MindMap, selected: 
     let mut clicked: Option<usize> = None;
     let cur_selected = *selected;
 
-    egui::ScrollArea::both()
-        .id_salt("wb_mm_diagram")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let inner_w = ui.available_width().max(cw);
-            let inner_h = ui.available_height().max(ch);
-            // 水平居中 + 顶部留白。
-            let off_x = ((inner_w - cw) * 0.5).max(8.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, inner_h), egui::Sense::hover());
-            let painter = ui.painter_at(rect);
-            let origin = rect.min + egui::vec2(off_x, PAD);
+    // 画布：按可用宽度居中，直接把内容放进外层竖向滚动流（树 + 详情说明框一屏滚动）。
+    let inner_w = ui.available_width().max(cw);
+    let off_x = ((inner_w - cw) * 0.5).max(8.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, ch), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let origin = rect.min + egui::vec2(off_x, PAD);
 
-            mm_flatten(&root, origin, 0, None, &mut elems);
+    mm_flatten(&root, origin, 0, None, &mut elems);
 
-            // 肘形连线（父右缘 → 中线 → 子左缘）：一级分支紫、其余浅灰。
-            for e in &elems {
-                if let Some(p) = e.parent {
-                    let pa = elems[p].rect;
-                    let p1 = egui::pos2(pa.right(), pa.center().y);
-                    let p2 = egui::pos2(e.rect.left(), e.rect.center().y);
-                    let midx = (p1.x + p2.x) * 0.5;
-                    let stroke = Stroke::new(
-                        if e.depth == 1 { 1.5 * scale } else { 1.1 * scale },
-                        if e.depth == 1 { theme::accent() } else { theme::border() },
-                    );
-                    painter.line_segment([p1, egui::pos2(midx, p1.y)], stroke);
-                    painter.line_segment([egui::pos2(midx, p1.y), egui::pos2(midx, p2.y)], stroke);
-                    painter.line_segment([egui::pos2(midx, p2.y), p2], stroke);
-                }
-            }
+    // 肘形连线（父右缘 → 中线 → 子左缘）：一级分支紫、其余浅灰。
+    for e in &elems {
+        if let Some(p) = e.parent {
+            let pa = elems[p].rect;
+            let p1 = egui::pos2(pa.right(), pa.center().y);
+            let p2 = egui::pos2(e.rect.left(), e.rect.center().y);
+            let midx = (p1.x + p2.x) * 0.5;
+            let stroke = Stroke::new(
+                if e.depth == 1 { 1.5 * scale } else { 1.1 * scale },
+                if e.depth == 1 { theme::accent() } else { theme::border() },
+            );
+            painter.line_segment([p1, egui::pos2(midx, p1.y)], stroke);
+            painter.line_segment([egui::pos2(midx, p1.y), egui::pos2(midx, p2.y)], stroke);
+            painter.line_segment([egui::pos2(midx, p2.y), p2], stroke);
+        }
+    }
 
-            // 节点卡片 + 评分徽章 + 时间戳 + 点击命中。
-            for (i, e) in elems.iter().enumerate() {
-                let r = e.rect;
-                let is_root = e.depth == 0;
-                let is_sel = cur_selected == Some(i);
-                let resp = ui.interact(r, ui.id().with("wb_mm_node").with(i), egui::Sense::click());
-                let hover = resp.hovered();
-                let (fill, text_c, border_c, sw) = if is_root {
-                    (theme::accent(), Color32::WHITE, theme::accent(), 1.0)
-                } else if e.has_kids {
-                    (if is_sel { theme::accent_soft_active() } else { theme::card_color() }, theme::accent(), theme::accent(), 1.1)
-                } else {
-                    let b = if hover || is_sel { theme::accent() } else { theme::border() };
-                    (if is_sel { theme::accent_soft() } else { theme::card_color() }, theme::text(), b, if hover || is_sel { 1.7 } else { 1.0 })
-                };
-                painter.rect_filled(r, CornerRadius::same(9), fill);
-                painter.rect_stroke(
-                    r,
-                    CornerRadius::same(9),
-                    Stroke::new(sw * scale, border_c),
-                    egui::StrokeKind::Inside,
-                );
-                // 标题 + 说明。
-                let pad = 11.0 * scale;
-                let title_top = r.top() + 6.0 * scale;
-                painter.galley_with_override_text_color(
-                    egui::pos2(r.left() + pad, title_top),
-                    e.title.clone(),
-                    text_c,
-                );
-                let title_h = e.title.size().y;
-                if let Some(d) = &e.detail {
-                    painter.galley_with_override_text_color(
-                        egui::pos2(r.left() + pad, title_top + title_h + 2.0 * scale),
-                        d.clone(),
-                        theme::muted(),
-                    );
-                }
-                // 评分徽章（主题节点子项数）：右上角圆底白字。
-                if e.has_kids {
-                    let c = egui::pos2(r.right() - 15.0 * scale, r.top() + 15.0 * scale);
-                    painter.circle_filled(c, 9.0 * scale, theme::accent());
-                    painter.text(
-                        c,
-                        egui::Align2::CENTER_CENTER,
-                        e.count.to_string(),
-                        egui::FontId::proportional((11.0 * scale).max(9.0)),
-                        Color32::WHITE,
-                    );
-                }
-                // 重要度（叶子 ★n）：左下角小字。
-                if !e.has_kids && e.val > 0 {
-                    let vf = egui::FontId::proportional((11.0 * scale).max(9.0));
-                    painter.with_clip_rect(r).text(
-                        egui::pos2(r.left() + pad, r.bottom() - 7.0 * scale),
-                        egui::Align2::LEFT_BOTTOM,
-                        format!("★{}", e.val),
-                        vf,
-                        theme::accent(),
-                    );
-                }
-                // 时间戳（mm:ss）：小字紫，右下角。
-                if !e.time.is_empty() {
-                    let tf = egui::FontId::monospace((10.5 * scale).max(9.0));
-                    painter.with_clip_rect(r).text(
-                        egui::pos2(r.right() - 10.0 * scale, r.bottom() - 7.0 * scale),
-                        egui::Align2::RIGHT_BOTTOM,
-                        &e.time,
-                        tf,
-                        theme::accent(),
-                    );
-                }
-                // 关键帧标记（若有）：右下角时间戳左侧一个小图钉。
-                if e.frame >= 0 {
-                    let tf = egui::FontId::proportional((12.0 * scale).max(9.0));
-                    painter.with_clip_rect(r).text(
-                        egui::pos2(r.right() - 10.0 * scale, r.bottom() - 24.0 * scale),
-                        egui::Align2::RIGHT_BOTTOM,
-                        "帧",
-                        tf,
-                        theme::muted(),
-                    );
-                }
-                if resp.clicked() {
-                    clicked = Some(i);
-                }
-            }
-        });
+    // 节点卡片 + 评分徽章 + 时间戳 + 点击命中。
+    for (i, e) in elems.iter().enumerate() {
+        let r = e.rect;
+        let is_root = e.depth == 0;
+        let is_sel = cur_selected == Some(i);
+        let resp = ui.interact(r, ui.id().with("wb_mm_node").with(i), egui::Sense::click());
+        let hover = resp.hovered();
+        let (fill, text_c, border_c, sw) = if is_root {
+            (theme::accent(), Color32::WHITE, theme::accent(), 1.0)
+        } else if e.has_kids {
+            (if is_sel { theme::accent_soft_active() } else { theme::card_color() }, theme::accent(), theme::accent(), 1.1)
+        } else {
+            let b = if hover || is_sel { theme::accent() } else { theme::border() };
+            (if is_sel { theme::accent_soft() } else { theme::card_color() }, theme::text(), b, if hover || is_sel { 1.7 } else { 1.0 })
+        };
+        painter.rect_filled(r, CornerRadius::same(9), fill);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(9),
+            Stroke::new(sw * scale, border_c),
+            egui::StrokeKind::Inside,
+        );
+        // 标题 + 说明。
+        let pad = 11.0 * scale;
+        let title_top = r.top() + 6.0 * scale;
+        painter.galley_with_override_text_color(
+            egui::pos2(r.left() + pad, title_top),
+            e.title.clone(),
+            text_c,
+        );
+        let title_h = e.title.size().y;
+        if let Some(d) = &e.detail {
+            painter.galley_with_override_text_color(
+                egui::pos2(r.left() + pad, title_top + title_h + 2.0 * scale),
+                d.clone(),
+                theme::muted(),
+            );
+        }
+        // 评分徽章（主题节点子项数）：右上角圆底白字。
+        if e.has_kids {
+            let c = egui::pos2(r.right() - 15.0 * scale, r.top() + 15.0 * scale);
+            painter.circle_filled(c, 9.0 * scale, theme::accent());
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                e.count.to_string(),
+                egui::FontId::proportional((11.0 * scale).max(9.0)),
+                Color32::WHITE,
+            );
+        }
+        // 重要度（叶子 ★n）：左下角小字。
+        if !e.has_kids && e.val > 0 {
+            let vf = egui::FontId::proportional((11.0 * scale).max(9.0));
+            painter.with_clip_rect(r).text(
+                egui::pos2(r.left() + pad, r.bottom() - 7.0 * scale),
+                egui::Align2::LEFT_BOTTOM,
+                format!("★{}", e.val),
+                vf,
+                theme::accent(),
+            );
+        }
+        // 时间戳（mm:ss）：小字紫，右下角。
+        if !e.time.is_empty() {
+            let tf = egui::FontId::monospace((10.5 * scale).max(9.0));
+            painter.with_clip_rect(r).text(
+                egui::pos2(r.right() - 10.0 * scale, r.bottom() - 7.0 * scale),
+                egui::Align2::RIGHT_BOTTOM,
+                &e.time,
+                tf,
+                theme::accent(),
+            );
+        }
+        // 关键帧标记（若有）：右下角时间戳左侧。
+        if e.frame >= 0 {
+            let tf = egui::FontId::proportional((12.0 * scale).max(9.0));
+            painter.with_clip_rect(r).text(
+                egui::pos2(r.right() - 10.0 * scale, r.bottom() - 24.0 * scale),
+                egui::Align2::RIGHT_BOTTOM,
+                "帧",
+                tf,
+                theme::muted(),
+            );
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
 
     // 点击后更新选中索引。
     if clicked.is_some() {
         *selected = clicked;
     }
 
-    // 选中节点详情说明框（导图下方，始终可见，不随树滚动）。
+    // 选中节点详情说明框（导图下方，随外层竖向滚动）。
     let sel_i = cur_selected.or(clicked);
     if let Some(i) = sel_i {
         if let Some(e) = elems.get(i) {
             ui.add_space(10.0);
             egui::Frame::new()
-                .fill(theme::accent_soft())
+                .fill(theme::card_color())
                 .stroke(Stroke::new(1.0, theme::accent()))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 10))
