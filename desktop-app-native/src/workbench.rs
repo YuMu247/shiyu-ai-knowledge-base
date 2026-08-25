@@ -2292,7 +2292,7 @@ impl State {
             ui.add_space(2.0);
             ui.label(RichText::new("拾语").size(19.5).strong().color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("v0.6 · 工作台").color(theme::muted()).size(12.0));
+                ui.label(RichText::new("v0.7 · 工作台").color(theme::muted()).size(12.0));
             });
         });
         ui.add_space(6.0);

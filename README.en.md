@@ -26,10 +26,12 @@ and polished full text, exportable to Markdown / SRT / PDF or published natively
 - **GPU transcription**: faster-whisper large-v3 with sentence-level timestamps + MFCC speaker diarization
 - **Chunked cleaning pipeline** (see [Workflow](#workflow)): proper-noun correction, filler removal, full-text polish
 - **Structured summaries**: essence highlights / Q&A / glossary & audience / keyword cards / mind map
-- **Keyframe vision**: sampled frames get picture captions from a local vision engine (image+text analysis pipelines run side by side)
+- **Keyframe vision**: sampled frames get picture captions from the AI multimodal engine (runs alongside the text pipeline)
 - **Dual text layers**: human-readable body + a trailing "📦 machine-readable layer" (structured YAML) ready for RAG ingestion
 - **Multiple exports**: Markdown, SRT, PDF (graphical mind map), Feishu docs (native mermaid mind-map whiteboard)
-- **Native desktop shell**: Rust/egui dual-process app, instant start, no browser, distributable
+- **Native desktop workbench**: Rust/egui dual-process app — three-pane layout (workflow / card wall + detail panel / knowledge tree + AI assistant), light & dark themes, instant start
+- **In-app video player**: WebView2 overlay with timestamp seek-to and cached playback (seeking & PiP supported)
+- **Series in one go**: batch-summarize every part of a multi-P series into a merged collection note; "⟳ Refresh" picks up new notes without restarting the app
 
 ![Note detail](docs/screenshots/detail.png)
 

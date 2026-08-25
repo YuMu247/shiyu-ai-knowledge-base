@@ -37,3 +37,7 @@ config.json
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# ±¾µØµ÷ÊÔ½ØÍ¼
+_shot/
+_shot_*.png
