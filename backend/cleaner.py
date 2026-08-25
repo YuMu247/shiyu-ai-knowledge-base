@@ -291,6 +291,50 @@ def _cap(s, n):
     return s if len(s) <= n else s[:n] + "…"
 
 
+def _dedupe_junk(text: str):
+    """确定性剔除重复卡死句（N-gram 紧邻重复只留一次，如「货币与薪水之间的货币与薪水之间的货币」）。
+
+    窗口 6~16 字，步进 1；连续两窗口文本一致 → 后续重复窗口删除。
+    """
+    if not text:
+        return text
+    parts = list(text)
+    i = 0
+    windows: dict[str, int] = {}
+    out = []
+    skip_until = -1
+    while i < len(parts):
+        if i <= skip_until:
+            i += 1
+            continue
+        found = False
+        for w in range(6, min(16, len(parts) - i) + 1):
+            cur = "".join(parts[i:i + w])
+            nxt = "".join(parts[i + w:i + 2 * w])
+            if cur == nxt:
+                # 重复两轮以上（如三连）也一并跳过
+                k = i + w
+                while "".join(parts[k:k + w]) == cur:
+                    k += w
+                if cur in windows:
+                    # 已知重复片段的第二轮：删除本窗口
+                    skip_until = k - 1
+                    found = True
+                    break
+                windows[cur] = i
+                # 保留第一轮，跳过紧接着的重复
+                out.extend(parts[i:i + w])
+                skip_until = i + 2 * w - 1
+                found = True
+                break
+        if not found:
+            out.append(parts[i])
+            i += 1
+        else:
+            i = skip_until + 1
+    return "".join(out)
+
+
 def _segment(cleaned, target=1200, max_blocks=28):
     """按字符数把清洗后的字幕切成语义块（段边界即句子边界，不切半句）。
 
@@ -458,11 +502,20 @@ _GENERATE_SYS = """你是资深知识编辑。基于视频的完整知识体系�
 - 只写有价值的信息；宁可精炼，不要注水。
 - 装饰（emoji/符号）不得挤压实质内容：先保证归纳质量，装饰只是点缀。
 
+【硬性规则（优先级最高）】
+1. 时间戳唯一性：全文时间戳只能引用「章节时间表」中出现的时刻；同一内容只标一个时间；禁止编造章节表之外的 mm:ss。无法定位的内容不标时间。
+2. 严格基于原文：术语解释只收视频中实际出现的概念；深度问答的答案必须能在知识点明细/正文片段中找到依据；需要延伸时用【延伸】前缀明确标注（如"【延伸】建议分散投资"）；禁止脑补视频未提及的人物/数据/建议。
+3. 定位准确：position 必须点明"视频通过什么内容、讲了什么核心问题"（如：通过副业增收与足球运动员暴富案例，引出标普500指数基金的普通人投资法），禁空泛（如"副业与投资理财的实用指南"）。
+4. 去重：核心结论与精华速览合并；同一观点不要在多个模块重复表述；引用标注用 [mm:ss] 短格式，链接不出现。
+5. 详细总结按章节组织：与「章节时间表」的章节标题/顺序保持一致。
+6. 术语格式：glossary 每条 term 必须是 2~8 字的标准术语名（禁止用句子/短语/整句充当、禁止为空）；def 以动词或判断词开头（如「以…」「指…」「是…」「跟踪…」）且不得重复专业词；若某概念无法提炼出标准术语名，则不要作为术语条目输出，直接并入 summary_md，禁止硬造。
+
 【输入说明】
 - 核心主题 + 主题树：内容的知识骨架。
 - 知识点明细：按主题归纳前的原始抽取，含编号/类型/标题/说明/时间点，是写总结的素材库。
 - 各段概述：按时间顺序的段落摘要，帮助你把握全片脉络，避免遗漏。
 - 关键帧画面说明（可选）：视频画面的描述。写总结时必须自然融入相关画面信息（如「演示中展示了…界面/图表」），让读者知道视频里发生了什么，而不只是说了什么。
+- 章节时间表：实际切片章节的起始时间与标题（mm:ss 标题），是时间戳的唯一合法来源。
 
 【输出结构】
 严格只输出 JSON：
@@ -471,16 +524,17 @@ _GENERATE_SYS = """你是资深知识编辑。基于视频的完整知识体系�
   "highlights": ["核心结论1", "核心结论2"],  // 3~6 条，每条≤30字，必须是结论或洞察，不是时间线复述
   "comparison": {"title":"对比标题","left_label":"左边对象名","left_points":["..."],"right_label":"右边对象名","right_points":["..."]} 或 null,  // 仅当内容本身是对比评测时才填，否则 null
   "summary": "全篇一句话结论（≤40字）",
-  "summary_md": "详细总结（Markdown，飞书文档风 §）：用 2~5 个贴合内容的二级标题（## ）分节；每节：先一句总起（| 自然段，≤2行），再 3~6 条要点列表（- 要点），关键洞察用引用块（> 金句）；涉及视频具体位置处附加（mm:ss）时间戳（如（08:23））；全篇不要大段连续叙述，总 {target_len} 字。",
+  "summary_md": "详细总结（Markdown，飞书文档风 §）：用 2~5 个贴合内容的二级标题（## ）分节；每节：先一句总起（| 自然段，≤2行），再 3~6 条要点列表（- 要点），关键洞察用引用块（> 金句）；涉及视频具体位置处附加 [mm:ss] 时间戳（如 [08:23]）；全篇不要大段连续叙述，总 {target_len} 字。",
   "keywords": ["关键词1", "关键词2"],  // 4~8 个关键词（概念/工具/技术名词）
   "audience": ["受众描述1", "受众描述2"],  // 3~5 类目标受众，具体到人群（如「自动驾驶算法工程师」）
-  "qa": [{"q": "问题1", "a": "回答1"}],  // 5~8 组深度问答：问题要具体，答案要有信息量（40~80字），覆盖核心机制/对比/权衡/误区
-  "glossary": [{"term": "术语1", "def": "一句话解释（≤40字）"}],  // 3~8 个术语解释，覆盖正文里的关键专名/缩写
+  "qa": [{"q": "问题1", "a": "回答1"}],  // 5~8 组深度问答：问题要具体，答案要有信息量（40~80字），基于原文；延伸建议加【延伸】前缀
+  "glossary": [{"term": "专业词(2~8字，标准术语名)", "def": "一句话解释（≤40字，以动词/判断词开头，如『以…』『指…』『是…』『跟踪…』）"}],  // 3~6 个术语解释，仅收录正文实际出现的专名/缩写；term 不得为空/整句，不得重复专业词
 }"""
 
 
 def _generate(api_config, core_topic, themes, knowledge, style_prompt,
-              chunk_briefs=None, frame_captions=None, duration_sec=0):
+              chunk_briefs=None, frame_captions=None, duration_sec=0,
+              chapter_map="", chapters=None):
     tree_lines = [f"核心主题：{core_topic or '（待定）'}"]
     for th in themes:
         kids = [k for k in knowledge
@@ -491,6 +545,12 @@ def _generate(api_config, core_topic, themes, knowledge, style_prompt,
         f"{k['id']}. [{k['type']}] {k['title']}：{k['detail']}（{k.get('time', '')}）"
         for k in knowledge)
     briefs = "\n".join(f"{i+1}. {b}" for i, b in enumerate(chunk_briefs or []) if b) or "（无）"
+    # 章节时间表（时间戳唯一合法来源，且助力按章节组织详细总结）
+    ch_lines = ""
+    if chapters:
+        ch_lines = "\n".join(
+            f"{fmt_mmss(c.get('start') or 0)} {c.get('title') or ''}"
+            for c in chapters)
     # 画面说明直接拼正文，格式「图N(时间)：caption」。frame_captions: [(time_str, caption)]
     caps = ""
     if frame_captions:
@@ -503,6 +563,7 @@ def _generate(api_config, core_topic, themes, knowledge, style_prompt,
         f"知识点明细：\n{items}\n\n"
         f"各段概述（按时间顺序）：\n{briefs}\n\n"
         + (f"关键帧画面说明：\n{caps}\n\n" if caps else "")
+        + (f"章节时间表（时间戳唯一合法来源）：\n{ch_lines}\n\n" if ch_lines else "")
         + f"视频时长约 {mins} 分钟。"
     )
     sys = _GENERATE_SYS.replace("{target_len}", target_len)
@@ -552,6 +613,11 @@ def _build_mindmap(core_topic, themes, knowledge, theme_of, block_time, frame_of
 
 
 def _build_chapters(blocks, knowledge, theme_of, block_text=None):
+    """章节构建：按块分章（主题投票），并把「时长 > 3 分钟」的章在内部切分。
+
+    切分规则：在章节 45%~70% 时长处找最近的块/语句边界切断；子章标题沿用
+    主题名（若无法细分则标注「（上）/（下）」），保证每章 ≤3 分钟。
+    """
     chapters, timeline = [], []
     for bi, blk in enumerate(blocks):
         ks = [k for k in knowledge if k.get("block") == bi]
@@ -565,9 +631,28 @@ def _build_chapters(blocks, knowledge, theme_of, block_text=None):
             theme = ""
         title = theme or f"第 {bi + 1} 段"
         text = (block_text or {}).get(bi) or " ".join(s["text"] for s in blk["segs"])
-        chapters.append({"start": blk["start"], "end": blk["end"], "title": title, "text": text})
-        timeline.append({"time": fmt_mmss(blk["start"]), "title": title, "desc": "",
-                         "event": "", "frame": -1, "caption": ""})
+        start, end = float(blk["start"]), float(blk["end"])
+        parts = [(start, end, title, text)]
+        if end - start > 180 and len(blk["segs"]) >= 4:
+            # 找累计时长接近 55% 的切点（句边界=seg 边界）
+            dur = end - start
+            target = start + dur * 0.55
+            cut = None
+            for i, s in enumerate(blk["segs"]):
+                if s.get("start", 0) >= target:
+                    cut = i
+                    break
+            if cut is None or cut < 2 or cut > len(blk["segs"]) - 2:
+                cut = max(2, len(blk["segs"]) // 2)
+            cut_start = blk["segs"][cut]["start"]
+            cut_end = blk["segs"][cut - 1]["end"]
+            t1 = " ".join(s["text"] for s in blk["segs"][:cut])
+            t2 = " ".join(s["text"] for s in blk["segs"][cut:])
+            parts = [(start, cut_end, title, t1), (cut_start, end, title, t2)]
+        for (st, en, ttl, txt) in parts:
+            chapters.append({"start": st, "end": en, "title": ttl, "text": txt})
+            timeline.append({"time": fmt_mmss(st), "title": ttl, "desc": "",
+                             "event": "", "frame": -1, "caption": ""})
     return chapters, timeline
 
 
@@ -577,17 +662,26 @@ def _norm_comparison(cmp_):
     return cmp_
 
 
-# ---- 全文润色排版 pass（正文第二版：AI 润色版）----
-_POLISH_SYS = """你是文字润色编辑。对下面这段已加标点的视频正文做润色排版，输出润色后的纯文本：
+# ---- 全文润色排版 pass（正文第二版：AI 清洗+润色版）----
+_POLISH_SYS = """你是视频正文编辑。下面是一段视频转录正文（可能含大量噪音），请清洗并润色，输出纯文本正文：
 
-要求：
-- 修正残留的同音错字、专名错误、中英混排错词（结合上下文大胆修正，如「DeepSick Harris」→「DeepSeek Harness」、「CloudCode」→「Claude Code」、「UI圈」→「UI 渲染」）；
-- 去掉口语填充词（然后/那/呢/就是说/兄弟们）与重复表达；
-- 把被拆碎的短句按语义合并成完整句子：一个完整意思只放一段，禁止把一句话拆成两段，段与段之间空一行；
-- 中英文之间加一个空格（如「Agent Loop 的」「DSH 是」）；英文单词与术语（Agent Loop、System Prompt、Runtime）保持完整，禁止从单词中间拆行；
-- 不新增原文没有的信息、不删除实质内容；不输出标题、序号、解释。
+【必须处理】
+1. 去转录噪音：重复卡死的词句（如「货币与薪水之间的货币与薪水之间的货币」）、语义崩坏的残句、语气词碎片；
+2. 过滤与主线无关的插播片段（如纪录片中穿插的其它场景对话）；无法判断是否相关时保留但放在独立段；
+3. 修正明显转录错误（结合上下文大胆修正，如「签证」→「合同」、「1.6 亿」→「1.6 亿美元合同金额」）；
+4. 去除口语填充词（然后/那/呢/就是说/兄弟们）与无意义重复；
+5. 短句按语义合并成完整句子：一个完整意思只放一段，段与段空一行；
+6. 中英文之间加空格（「Agent Loop 的」）；英文术语保持完整，禁止单词中间拆行；
+7. 保留说话人原意与全部实质信息——不新增原文没有的内容，不删除实质内容；
+8. 如正文含明显主题转换，用「—— 主题转换 ——」分隔行标注；
+9. 重复卡死的整句（同一短语紧邻出现两次以上）直接删除，只保留一次完整表达。
 
-只输出润色后的正文文本。"""
+【禁止】
+- 不输出标题、序号、解释、总结；
+- 不脑补视频未提及的人物、数据；
+- 不把修饰语写成一段、正文拆两段（完整意思只放一段）。
+
+只输出清洗后的正文文本。"""
 
 
 def _split_text_at(t: str, limit: int):
@@ -713,7 +807,8 @@ def ai_clean(segs, api_config, progress=None):
             chunk_briefs.append(brief)
         # 正文：模型整理结果若明显偏短（可能被截断/未返回），回退原文拼接。
         raw = "".join(s["text"] for s in blk["segs"])
-        block_text[bi] = body if len(body) >= len(raw) * 0.5 else raw
+        raw = _dedupe_junk(raw)
+        block_text[bi] = _dedupe_junk(body) if len(body) >= len(raw) * 0.5 else raw
         for p in pts:
             knowledge.append({**p, "block": bi, "id": len(knowledge) + 1})
         block_time[bi] = fmt_mmss(blk["start"])
@@ -743,13 +838,16 @@ def ai_clean(segs, api_config, progress=None):
     for k in knowledge:
         theme_of.setdefault(k["id"], "其他")
 
-    # 5. reduce 2：终稿生成（主题树 + 知识点 + 段概述全量注入）
+    # 5. reduce 2：终稿生成（主题树 + 知识点 + 段概述 + 章节时间表 全量注入）
     if progress:
         progress("撰写总结与导图…", 0.94)
     duration = segs[-1]["end"] if segs else 0
+    # 章节 + 时间轴 先确定性构建（供终稿 prompt 作为时间戳唯一来源；>3min 自动细分）
+    chapters, timeline = _build_chapters(blocks, knowledge, theme_of, block_text)
     try:
         gen = _generate(api_config, core_topic, themes, knowledge, style_prompt,
-                        chunk_briefs=chunk_briefs, duration_sec=duration)
+                        chunk_briefs=chunk_briefs, duration_sec=duration,
+                        chapters=chapters)
     except Exception:
         gen = {}
     if not isinstance(gen, dict):
@@ -761,13 +859,10 @@ def ai_clean(segs, api_config, progress=None):
     # 6. 确定性构建富思维导图树（frame 归属在 enrich_with_frames 阶段回填）
     mindmap = _build_mindmap(core_topic, themes, knowledge, theme_of, block_time, {})
 
-    # 7. 章节 + 时间轴（按分段块，标题=该块多数知识点所属主题；正文用整理后的标点文本）
-    chapters, timeline = _build_chapters(blocks, knowledge, theme_of, block_text)
-
-    # 8. 全文润色排版 pass：正文第二版（polished），失败静默回退原文
+    # 7. 全文润色排版 pass：正文第二版（polished），失败静默回退原文
     polish_chapters(chapters, api_config, progress)
 
-    # 9. 精华速览（确定性构建，主题分节 + 要点/引述/时间点）
+    # 8. 精华速览（确定性构建，主题分节 + 要点/引述/时间点）——独立内容模块，保留展示
     essence = _build_essence(themes, knowledge, theme_of)
 
     def _norm_list(v, n=None):
@@ -781,9 +876,62 @@ def ai_clean(segs, api_config, progress=None):
             qa.append({"q": item["q"].strip(), "a": item["a"].strip()})
     glossary = []
     for item in (gen.get("glossary") or []):
-        if isinstance(item, dict) and (item.get("term") or "").strip():
-            glossary.append({"term": item["term"].strip(),
-                             "def": (item.get("def") or "").strip()})
+        if not isinstance(item, dict):
+            continue
+        term = (item.get("term") or "").strip()
+        gdef = (item.get("def") or "").strip()
+        # 容错 1：term 为空 → 从 def 拆分（「术语：解释」式写法的冒号前段）
+        if not term and re.match(r"^[^：:]{2,14}[：:]", gdef):
+            m2 = re.match(r"^([^：:]{2,14})[：:]\s*(.*)$", gdef)
+            if m2:
+                term, gdef = m2.group(1).strip(), m2.group(2).strip()
+        # 容错 2：def 开头自带术语名（「★★ 指数基金：跟踪…」或「指数基金——跟踪…」）→ 拆分
+        if not term:
+            m3 = re.match(r"^[\*★\s]*([^：:，。,；]{2,12})[：:——]\s*(.+)$", gdef)
+            if m3:
+                term, gdef = m3.group(1).strip(), m3.group(2).strip()
+        # 容错 3：仍无术语名 → 用解释首句前 6 字兜底（绝不整句当解释裸显）
+        if not term:
+            seg = re.split(r"[，,。；;]", gdef, 1)[0]
+            term = seg.strip()[:8] or "术语"
+        if term and gdef:
+            glossary.append({"term": term, "def": gdef})
+
+    def _norm_audience(v):
+        """受众容错：LLM 可能输出单条长串（含分隔符/空格/句式）→ 拆分成规范小标签。
+
+        拆分两层：① 人群类词（年轻人/人群/新手/用户/投资者…）后的空格；
+        ② 超长片段再按语句连接词（关注/对/适合/面向/需要…）前的空格切分。
+        最后超长项截断，绝不整句当标签。
+        """
+        anchor = re.compile(r"(?<=[群人新手用户投资者从业者爱好者])[\s]+")
+        joiner = re.compile(r"\s+(?=(关注|对|适合|面向|需要|寻求|希望|想))")
+        out = []
+        if not isinstance(v, list):
+            v = [v]
+        for raw in v:
+            if not isinstance(raw, str):
+                continue
+            for piece0 in re.split(r"[，,；;、|\n\t]+", raw):
+                piece = piece0.strip().strip('"“”')
+                if not piece:
+                    continue
+                subs = anchor.split(piece)
+                queue = list(subs)
+                while queue:
+                    p = queue.pop(0).strip().strip('"“”')
+                    if not p:
+                        continue
+                    if len(p) > 16:
+                        parts = joiner.split(p)
+                        if len(parts) > 1:
+                            queue = parts[1:] + queue
+                            p = parts[0].strip()
+                    if len(p) > 14:
+                        p = p[:14].rstrip("的")
+                    if len(p) >= 4:
+                        out.append(p)
+        return out[:6]
 
     return {
         "position": (gen.get("position") or "").strip(),
@@ -796,7 +944,7 @@ def ai_clean(segs, api_config, progress=None):
         "mindmap": mindmap,
         "essence": essence,
         "keywords": _norm_list(gen.get("keywords"), 8),
-        "audience": _norm_list(gen.get("audience"), 5),
+        "audience": _norm_audience(gen.get("audience")),
         "qa": qa[:8],
         "glossary": glossary[:8],
         "duration_sec": duration,

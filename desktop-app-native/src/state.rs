@@ -60,6 +60,12 @@ pub struct Config {
     #[serde(default)] pub bg_image: Option<String>,    // 本地图片路径
     /// 背景视频（本地 mp4/webm/mov）路径；运行时由后端抽帧为循环帧序列。
     #[serde(default)] pub bg_video: Option<String>,
+    /// 各卡片类型不透明度（0.4~1.0），配合背景实现毛玻璃质感。
+    #[serde(default = "default_card_opacity")] pub card_opacity: f32,      // 卡片墙信息卡
+    #[serde(default = "default_card_opacity")] pub workflow_opacity: f32,  // 左栏解析卡
+    #[serde(default = "default_card_opacity")] pub detail_opacity: f32,    // 点开后详情信息卡
+    #[serde(default = "default_card_opacity")] pub ai_opacity: f32,        // AI 助手卡
+    #[serde(default = "default_card_opacity")] pub video_opacity: f32,     // 视频卡
     #[serde(default = "default_font_scale")] pub font_scale: f32,
     // 历史自动清理：Some(天数) 表示删除超过该天数的记录
     #[serde(default)] pub auto_delete_days: Option<u32>,
@@ -70,6 +76,10 @@ pub struct Config {
 
 fn default_font_scale() -> f32 {
     1.0
+}
+
+fn default_card_opacity() -> f32 {
+    0.9
 }
 
 impl Default for Config {
@@ -89,6 +99,11 @@ impl Default for Config {
             dark_mode: false,
             bg_image: None,
             bg_video: None,
+            card_opacity: default_card_opacity(),
+            workflow_opacity: default_card_opacity(),
+            detail_opacity: default_card_opacity(),
+            ai_opacity: default_card_opacity(),
+            video_opacity: default_card_opacity(),
             font_scale: 1.0,
             auto_delete_days: None,
             feishu_mode: String::new(),

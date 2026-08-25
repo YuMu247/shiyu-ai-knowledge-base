@@ -262,16 +262,21 @@ def extract_frames(video_path: str, task_dir: str, n: int = 5):
 
     frame_dir = os.path.join(task_dir, "frames")
     os.makedirs(frame_dir, exist_ok=True)
-    ts_list = [0.0, 0.25, 0.5, 0.75, 0.9]
+    ts_list = [0.0, 0.25, 0.5, 0.75, 0.85]
     paths = []
     for i, frac in enumerate(ts_list):
-        t = dur * frac
+        # clamp 到时长内侧（B站合并 mp4 头时长可能略大于实际，seek 超界会被 ffmpeg 拒绝）
+        t = max(0.0, min(dur * frac, dur - 2.0))
         out = os.path.join(frame_dir, f"frame_{i+1}.jpg")
-        subprocess.run(
-            [_ffmpeg(), "-y", "-ss", str(t), "-i", video_path,
-             "-frames:v", "1", "-q:v", "3", "-vf", "scale=480:-2", out],
-            check=True, capture_output=True,
-        )
+        try:
+            subprocess.run(
+                [_ffmpeg(), "-y", "-ss", str(t), "-i", video_path,
+                 "-frames:v", "1", "-q:v", "3", "-vf", "scale=480:-2", out],
+                check=True, capture_output=True, timeout=120,
+            )
+        except Exception:
+            # 单帧失败不拖垮整个任务：跳过继续（后续章节帧同理已容错）
+            continue
         paths.append(f"/frames/{os.path.basename(task_dir)}/frame_{i+1}.jpg")
     return paths
 

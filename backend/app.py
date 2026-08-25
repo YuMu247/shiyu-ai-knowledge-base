@@ -506,17 +506,29 @@ INTERMEDIATE = {"video.mp4", "video.mkv", "video.webm", "audio.wav",
 
 
 def clean_task_cache(task_dir):
-    """Delete intermediate media files in a task dir (keep md/srt/frames)."""
+    """Delete intermediate media files in a task dir (keep md/srt/frames)。
+    video.mp4 不删：转移到全局视频缓存 videos/<task_id>.mp4，供应用内播放器秒开。"""
     if not os.path.isdir(task_dir):
         return 0
     removed = 0
+    task_id = os.path.basename(task_dir)
     for name in os.listdir(task_dir):
         # yt-dlp 也产出 video.f<id>.mp4 等形式，前缀 video./audio.
         if name in INTERMEDIATE or name.startswith("video.") or name.startswith("audio."):
             p = os.path.join(task_dir, name)
             try:
                 if os.path.isfile(p):
-                    os.remove(p)
+                    # 主视频 → 转移缓存（幂等：已存在则跳过）
+                    if name in ("video.mp4", "video.mkv", "video.webm"):
+                        vdir = os.path.join(config.WORKSPACE, "videos")
+                        os.makedirs(vdir, exist_ok=True)
+                        dest = os.path.join(vdir, f"{task_id}.mp4")
+                        if not os.path.isfile(dest):
+                            os.replace(p, dest)
+                        else:
+                            os.remove(p)
+                    else:
+                        os.remove(p)
                     removed += 1
             except OSError:
                 pass

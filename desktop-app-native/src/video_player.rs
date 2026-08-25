@@ -45,23 +45,26 @@ impl VideoPlayer {
             self.tried_once = true;
         }
         let url = format!("{base}/api/notes/{note_id}/player");
+        // 根治黑窗：创建前就「不可见 + 屏幕外」——wry builder 支持 with_visible/with_bounds，
+        // 避免 build_as_child 创建瞬间以默认位置(左上角)闪现黑块；后续定位成功才显示。
+        let off = wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(-10000, -10000)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(1, 1)),
+        };
         match wry::WebViewBuilder::new()
             .with_url(&url)
             .with_autoplay(false)
+            .with_visible(false)
+            .with_bounds(off)
             .build_as_child(frame)
         {
             Ok(wv) => {
-                // 两段式：先移到屏幕外 + 隐藏，等 update() 定位成功且矩形合法再显示，
-                // 避免 WebView 创建瞬间以默认位置（左上角）闪出黑块。
+                // 二次保险：再收一次屏幕外+隐藏（部分平台 builder 选项可能滞后生效）
                 let _ = wv.set_visible(false);
-                let off = wry::Rect {
-                    position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(-10000, -10000)),
-                    size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(1, 1)),
-                };
                 let _ = wv.set_bounds(off);
                 self.webview = Some(wv);
                 self.note_id = note_id.to_string();
-                self.log.push(format!("wry WebView2 创建成功(先隐藏) -> {url}"));
+                self.log.push(format!("wry WebView2 创建成功(创建前屏外+隐藏) -> {url}"));
                 true
             }
             Err(e) => {

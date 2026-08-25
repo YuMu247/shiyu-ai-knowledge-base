@@ -143,7 +143,12 @@ def _front_matter(title, url, platform, result, series=None):
                   "series_page_title", "series_total"):
             v = series.get(k)
             if v is not None and v != "":
-                fm[k] = v
+                v = str(v).strip()
+                # 归一化历史污染（旧值可能被多层引号包裹，' 或 "）
+                while len(v) >= 2 and v[0] in ("'", '"') and v[-1] == v[0]:
+                    v = v[1:-1].strip()
+                if v != "":
+                    fm[k] = v
     return "---\n" + _dump(fm) + "---\n"
 
 
@@ -312,13 +317,13 @@ def build_md(title: str, url: str, result: dict, series: dict | None = None) -> 
     body.append("---")
     body.append("")
 
-    # 完整正文（AI 润色版，含时间戳）
-    body.append("◈ 完整正文（AI 润色，含时间戳）")
+    # 完整正文（AI 清洗润色版，含时间戳；段标题用 [来源 mm:ss] 短格式，链接只在文末源信息）
+    body.append("◈ 完整正文（AI 清洗润色，含时间戳）")
     body.append("")
     for c in (result.get("chapters") or []):
-        start_link = _tlink(url, fmt_mmss(c.get("start", 0))) if c.get("start") is not None else ""
+        start_mmss = fmt_mmss(c.get("start", 0)) if c.get("start") is not None else ""
         end_mmss = fmt_mmss(c.get("end", 0)) if c.get("end") is not None else ""
-        body.append(f"**【{start_link} - {end_mmss}】{c.get('title', '')}**")
+        body.append(f"**[{start_mmss} - {end_mmss}] {c.get('title', '')}**")
         body.append("")
         body.append((c.get("polished") or c.get("text") or "").strip())
         body.append("")

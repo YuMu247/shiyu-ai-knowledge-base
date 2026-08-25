@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = "0.36.1"
+# eframe 默认带 wgpu；glow(OpenGL) 特性用于渲染故障兜底（SHIYU_RENDERER=glow）
+eframe = { version = "0.36.1", features = ["glow"] }
 egui = "0.36"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

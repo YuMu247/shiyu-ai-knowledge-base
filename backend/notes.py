@@ -21,6 +21,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -266,11 +267,14 @@ def import_imageio_ffmpeg():
     import imageio_ffmpeg  # noqa: PLC0415
     return imageio_ffmpeg
 
+_SPAN = re.compile(r"\[(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\]")
+
+
 def _doc_flow(md: str) -> list[dict]:
     """人读层 markdown → 文档流块（type: heading/para/bullet/code；time 可跳转视频）。
 
-    跳过文首 YAML front-matter 区域（第一对 --- 之间），避免 title:/source: 等
-    元数据行被当成正文段落渲染。
+    只保留「完整正文」区间（从 ◈ 完整正文 起到「一句话总结」前）——E 卡已展示
+    定位/结论/详细总结等高阶总结，正文区只提供清洗后的正文段落，避免内容重复。
     """
     blocks = []
     in_code = False
@@ -281,9 +285,23 @@ def _doc_flow(md: str) -> list[dict]:
             if l.strip() == "---":
                 start = i + 1
                 break
-    for raw in lines[start:]:
+    body = lines[start:]
+    # 定位正文区间
+    b0, b1 = None, len(body)
+    for i, l in enumerate(body):
+        if "完整正文" in l and b0 is None:
+            b0 = i
+        if "一句话总结" in l and b0 is not None:
+            b1 = i
+            break
+    if b0 is None:
+        b0 = 0
+    for raw in body[b0:b1]:
         s = raw.strip()
         if not s:
+            continue
+        if "完整正文" in s and len(s) < 40:
+            # 章节标题行不渲染（段标题已各自带时间信息）
             continue
         if s.startswith("```"):
             if not in_code:
@@ -297,6 +315,15 @@ def _doc_flow(md: str) -> list[dict]:
             continue
         if s == "---":
             continue
+        # 段标题 **[00:00 - 03:15] 标题** → heading + 可点击时间
+        span_m = _SPAN.search(s)
+        if s.startswith("**[") and span_m:
+            title_clean = re.sub(r"\*\*|\[[0-9:]{5}\s*-\s*[0-9:]{5}\]", "", s).strip()
+            blocks.append({
+                "type": "heading", "text": title_clean,
+                "time": {"mmss": span_m.group(1), "sec": _to_sec(span_m.group(1))},
+            })
+            continue
         if s.startswith("#"):
             t = re.sub(r"^#+\s*", "", s)
             blocks.append({"type": "heading", "text": t})
@@ -304,7 +331,7 @@ def _doc_flow(md: str) -> list[dict]:
         if re.match(r"^[\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u2B50\uD83C-\uD83E][\s\S]*", s) and len(s) < 40:
             blocks.append({"type": "heading", "text": re.sub(r"^[\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u2B50\uD83C-\uD83E]+[ \t]*", "", s)})
             continue
-        time_m = _MMSS.search(s)
+        time_m = _MMSS.search(s) or _SPAN.search(s)
         time_info = None
         if time_m:
             mmss = time_m.group(1)
@@ -374,9 +401,16 @@ def series_overview(sid: str):
         seen_pages.add(key)
         unique_members.append(c)
     members = unique_members
-    total = max(int((members[0]["series"] or {}).get("total") or len(members)), len(members))
+
+    def _int_safe(v, default=0):
+        try:
+            return int(str(v).strip().strip("'\""))
+        except (TypeError, ValueError):
+            return default
+
+    total = max(_int_safe((members[0]["series"] or {}).get("total"), len(members)), len(members))
     pages = []
-    for c in sorted(members, key=lambda x: int(x["series"].get("page") or 0)):
+    for c in sorted(members, key=lambda x: _int_safe(x["series"].get("page"))):
         pages.append({
             "page": c["series"].get("page"),
             "page_title": c["series"].get("page_title") or c["title"],
@@ -678,9 +712,20 @@ def _serve_video_file(path: str, request: Request):
 def note_video(note_id: str, request: Request, quality: int = 720):
     """返回视频文件（就绪）或 {status:downloading,progress}（下载中）。"""
     _entry_dir(note_id)  # 404 if 笔记不存在
+    # ① 任务缓存优先：job 处理时的 video.mp4 已被 clean 转移进 videos 缓存（秒开）
     path = _video_path(note_id)
     if os.path.isfile(path):
         return _serve_video_file(path, request)
+    # ② 任务目录残存文件（清理前后时序）
+    job_video = os.path.join(config.WORKSPACE, note_id, "video.mp4")
+    if os.path.isfile(job_video):
+        vdir = _videos_dir()
+        os.makedirs(vdir, exist_ok=True)
+        try:
+            os.replace(job_video, path)
+            return _serve_video_file(path, request)
+        except OSError:
+            pass
     _start_download(note_id, quality)
     with _video_lock:
         dl = _video_downloading.get(note_id, False)
@@ -698,14 +743,30 @@ video{width:100%;height:100%;display:block;background:#000;object-fit:contain}
   color:#9CA3AF;background:#111827;pointer-events:none}
 #status.hidden{display:none}
 #status.err{color:#F87171}
+/* 自定义紧凑控制条：统一小按钮尺寸，避免原生控件在小窗口尺寸不符 */
+#bar{position:absolute;left:0;right:0;bottom:0;height:26px;display:flex;align-items:center;gap:5px;
+  padding:0 7px;box-sizing:border-box;background:linear-gradient(transparent,rgba(0,0,0,.75));color:#E5E7EB}
+#bar.hidden{display:none}
+#sp{flex:1 1 auto}
+#pp,#pip{width:20px;height:20px;flex:0 0 auto;background:rgba(255,255,255,.16);border:none;border-radius:5px;
+  color:#fff;font-size:11px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;margin:0}
+#pp:hover,#pip:hover{background:rgba(255,255,255,.3)}
 </style></head><body>
-<video id="v" controls playsinline></video>
+<video id="v" playsinline></video>
 <div id="status">加载中…</div>
+<div id="bar" class="hidden">
+<button id="pp" title="播放/暂停">▶</button>
+<span id="sp"></span>
+<button id="pip" title="画中画">⧉</button>
+</div>
 <script>
-const VID=document.getElementById('v'), ST=document.getElementById('status');
+const VID=document.getElementById('v'), ST=document.getElementById('status'), BAR=document.getElementById('bar'),
+PP=document.getElementById('pp'), PIP=document.getElementById('pip');
 const U="/api/notes/__NOTE_ID__/video";
+let pendingSeek=null;
 function setStatus(t,err){ST.style.display='flex';ST.textContent=t;ST.classList.toggle('err',!!err);}
 function hideStatus(){ST.style.display='none';}
+function upd(){PP.textContent=VID.paused?'▶':'❚❚';}
 async function load(){
   for(let i=0;i<600;i++){
     try{
@@ -726,12 +787,28 @@ async function load(){
   }
   setStatus('加载超时',true);
 }
-let pendingSeek=null;
-VID.addEventListener('loadedmetadata',()=>{ if(pendingSeek!=null&&VID.duration){ VID.currentTime=Math.max(0,Math.min(pendingSeek,VID.duration)); pendingSeek=null; } });
+VID.addEventListener('loadedmetadata',()=>{ BAR.classList.remove('hidden'); upd();
+  if(pendingSeek!=null&&VID.duration){ VID.currentTime=Math.max(0,Math.min(pendingSeek,VID.duration)); pendingSeek=null; } });
+VID.addEventListener('play',upd);VID.addEventListener('pause',upd);VID.addEventListener('ended',upd);
+PP.addEventListener('click',()=>{ if(VID.paused){VID.play().catch(()=>{});}else{VID.pause();} });
+PIP.addEventListener('click',()=>{ if(document.pictureInPictureElement){document.exitPictureInPicture();}else if(VID.requestPictureInPicture){VID.requestPictureInPicture().catch(()=>{});} });
 window.seekTo=function(sec){ if(!isFinite(sec))return; if(VID.duration){ VID.currentTime=Math.max(0,Math.min(sec,VID.duration)); } else { pendingSeek=sec; } };
 window.getTime=function(){ return VID.currentTime; };
 load();
 </script></body></html>"""
+
+
+@router.get("/notes/{note_id}/video-status")
+def note_video_status(note_id: str):
+    """视频缓存状态（轻量，不触发下载）：cached=可直接播放，msg 说明来源。"""
+    _entry_dir(note_id)  # 404 if 笔记不存在
+    path = _video_path(note_id)
+    job_video = os.path.join(config.WORKSPACE, note_id, "video.mp4")
+    if os.path.isfile(path):
+        return {"ok": True, "cached": True, "source": "cache"}
+    if os.path.isfile(job_video):
+        return {"ok": True, "cached": True, "source": "job", "moving": True}
+    return {"ok": True, "cached": False, "source": "none"}
 
 
 @router.get("/notes/{note_id}/player")
@@ -739,3 +816,193 @@ def note_player(note_id: str):
     """应用内播放器页面（同源，供 WebView2 加载用）。"""
     _entry_dir(note_id)
     return HTMLResponse(_PLAYER_HTML.replace("__NOTE_ID__", note_id))
+
+
+# ---------------- 主题综述 ----------------
+
+class OverviewReq(BaseModel):
+    topic: str
+    api_key: str | None = None
+    base_url: str | None = None
+    api_model: str | None = None
+
+
+def _video_key(m: dict, st: dict) -> str:
+    """视频唯一键：source 有 BV → BV；否则用标题归一（同标题视为同一视频）。"""
+    src = str(m.get("source") or "") + str(st.get("source") or "")
+    bv = re.search(r"BV[0-9A-Za-z]{10}", src)
+    if bv:
+        return "bv:" + bv.group(0)
+    title = (st.get("title") or m.get("title") or "").strip()
+    return "title:" + title[:24]
+
+
+def _scan_structured(entries: list[dict]) -> list[tuple[dict, dict]]:
+    """扫描历史，返回 [(meta, structured)]，按视频去重（同一视频只保留 1 份，取最新）。"""
+    root = _history_root()
+    by_key: dict[str, tuple[dict, dict]] = {}
+    for m in entries:
+        if not m:
+            continue
+        # kind 以目录 meta.json 为准（index.json 由壳维护，不含 kind）
+        meta_file = _read_json(os.path.join(root, m["id"], "meta.json")) or m
+        if meta_file.get("kind") == "summary":
+            continue
+        st = _read_json(os.path.join(root, m["id"], "structured.json")) or {}
+        md = _read_text(os.path.join(root, m["id"], "result.md"))
+        if not st and not md:
+            continue
+        key = _video_key(meta_file, st)
+        cur = by_key.get(key)
+        # 同视频冲突时保留创建时间更新的（重跑结果覆盖旧版）
+        if cur is None or (meta_file.get("created_at") or 0) >= (cur[0].get("created_at") or 0):
+            by_key[key] = (meta_file, st)
+    return list(by_key.values())
+
+
+def _match_topic(items: list[tuple[dict, dict]], topic: str, top: int = 6) -> list:
+    """按主题匹配（不同视频去重后）：命中优先；不足 3 个时补最近的不同视频。"""
+    scored = []
+    for m, st in items:
+        hay = " ".join([
+            str(m.get("title") or ""), str(st.get("title") or ""),
+            str(st.get("position") or ""), str(st.get("summary") or ""),
+            " ".join(str(k) for k in (st.get("keywords") or [])),
+            " ".join(str(k) for k in (m.get("tags") or [])),
+        ]).lower()
+        hit = topic.lower() in hay
+        scored.append((hit, -(m.get("created_at") or 0), m, st))
+    scored.sort()
+    picked = [s for s in scored if s[0]][:top]
+    if len(picked) < 3:
+        rest = [s for s in scored if not s[0]][: max(0, 3 - len(picked))]
+        picked += rest
+    return [(m, st) for _, _, m, st in picked]
+
+
+def _overview_prompt(topic: str, notes: list[tuple[dict, dict]]) -> str:
+    """优化版综述 prompt：按主题聚合 + 交叉洞察 + 来源去重（用户 v2 规范）。"""
+    blocks = []
+    for m, st in notes:
+        title = st.get("title") or m.get("title") or "未命名笔记"
+        pos = st.get("position") or ""
+        hl = st.get("highlights") or []
+        tl = st.get("timeline") or []
+        block = f"视频《{title}》\n定位：{pos}\n要点：{'; '.join(str(h) for h in hl[:6])}"
+        if tl:
+            tls = "; ".join(f"{t.get('time') or ''} {t.get('title') or ''}" for t in tl[:6])
+            block += f"\n时间线：{tls}"
+        blocks.append(block)
+    return (
+        "你是一个知识综述专家。任务：将多篇视频笔记整合成一篇有洞察的主题综述。\n"
+        "以下笔记已按视频去重（同一视频只保留一份），每个《视频》块来自不同视频：\n\n"
+        + "\n\n".join(blocks)
+        + f"\n\n主题：{topic}\n"
+        "## 硬性规则\n"
+        "1. 按主题聚合，不按篇罗列：把所有视频的打散观点按知识点重新分组，每主题写综合后的观点，禁逐篇复述。主题 3-6 个。\n"
+        "2. 必须有交叉洞察：分析观点间的关系（因果/递进/对比/矛盾）；无分歧则明说\"本组视频高度共识\"。\n"
+        "3. 时间戳分工（重要）：核心观点正文内**禁止每句都带 [mm:ss]**——行内只保留极少数关键引用；每个主题段**末尾**集中标注 1-2 个主要来源，格式 `> 主要来源：[视频简称 mm:ss / mm:ss]`，同一视频同一时间点不重复。时间轴模块负责\"找得到\"，正文负责\"讲清楚\"。\n"
+        "4. 全文 500-800 字；导言 1-2 句给核心共识，不说废话。\n"
+        "## 输出结构\n"
+        "## 导言\n## 核心观点（### 主题N：标题 + 综合观点 + 段末『主要来源』行）\n## 交叉洞察\n## 关键时间轴（精选 4-6 条：`- [视频简称 mm:ss] 摘要`，与正文不重复堆砌）\n## 来源（视频标题列表，同一视频一次）\n"
+        "只输出 Markdown。"
+    )
+
+
+@router.post("/overview")
+def create_overview(req: OverviewReq):
+    """主题综述：不同视频的笔记 → LLM 按主题聚合整合成综述文档，存入知识库。
+
+    同视频多版本先去重；全部来自同一视频时提示（不生成伪综述）。
+    """
+    topic = (req.topic or "").strip()
+    if not topic:
+        raise HTTPException(400, "主题不能为空")
+    from .cleaner import _chat_text
+
+    cfg = _ai_config(req)
+    if not cfg.get("api_key"):
+        raise HTTPException(400, "未配置 AI Key，请先到设置填写")
+
+    entries = _entries()
+    items = _scan_structured(entries)
+    notes = _match_topic(items, topic)
+
+    # 跨视频判定：去重后仍只有 1 个来源 → 提示（不硬生成）
+    srcs = set(_video_key(m, st) for m, st in notes)
+    if len(srcs) <= 1:
+        one = notes[0][1].get("title") or notes[0][0].get("title") or "该视频"
+        raise HTTPException(
+            400,
+            f"匹配到的笔记均来自同一视频《{one}》——"
+            "建议先在知识库积累多个不同视频，或换个更宽的主题。",
+        )
+
+    try:
+        md = _chat_text(
+            cfg,
+            "你是严谨的知识综述专家，用中文输出结构清晰的 Markdown。",
+            _overview_prompt(topic, notes),
+            temperature=0.5, max_tokens=2600, timeout=300,
+        )
+    except Exception as e:
+        raise HTTPException(500, f"综述生成失败：{e}")
+
+    # 结构化结果：position=导言，highlights=各篇观点首句（供 E 卡顶部）
+    md_lines = [ln.strip() for ln in md.splitlines()]
+    position = ""
+    for i, ln in enumerate(md_lines):
+        if ln.startswith("## 导言"):
+            for j in range(i + 1, min(i + 4, len(md_lines))):
+                if md_lines[j]:
+                    position = md_lines[j].strip(" #*")[:120]
+                    break
+            break
+    hl = []
+    for ln in md_lines:
+        # 「核心观点」下的 ### 主题标题 → E 卡核心结论预览
+        if ln.startswith("### ") and len(hl) < 5:
+            hl.append(ln[4:].strip()[:60])
+        elif ln.startswith("**《") and "**" in ln[3:] and len(hl) < 5:
+            hl.append(ln.strip(" *")[:60])
+
+    note_id = uuid.uuid4().hex[:8]
+    d = os.path.join(_history_root(), note_id)
+    os.makedirs(d, exist_ok=True)
+    ts = int(time.time())
+    meta = {
+        "id": note_id, "kind": "summary",
+        "title": f"《{topic}》主题综述",
+        "source": f"{len(notes)} 篇笔记",
+        "date": time.strftime("%Y-%m-%d"), "created_at": ts,
+        "platform": "other", "category": "indigo",
+        "tags": [topic, "综述", f"{len(notes)} 篇"],
+        "series": None,
+    }
+    st = {
+        "mode": "structured", "title": meta["title"], "position": position,
+        "summary_md": md, "summary": position, "highlights": hl,
+        "keywords": [topic, "综述"], "timeline": [], "qa": [], "glossary": [],
+        "mindmap": {"root": "", "children": []},
+    }
+    with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(d, "result.md"), "w", encoding="utf-8") as f:
+        f.write(f"---\ntitle: {meta['title']}\nkind: summary\nsource: {meta['source']}\ntags: {topic}, 综述\ncreated_at: {ts}\n---\n\n{md}")
+    with open(os.path.join(d, "structured.json"), "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+
+    # 更新索引（结构不一致时静默重建）
+    root = _history_root()
+    idx = _read_json(os.path.join(root, "index.json"))
+    if not isinstance(idx, list):
+        idx = [e for e in _entries() if isinstance(e, dict)]
+    idx = [e for e in idx if not (isinstance(e, dict) and e.get("id") == note_id)]
+    idx.insert(0, meta)
+    try:
+        with open(os.path.join(root, "index.json"), "w", encoding="utf-8") as f:
+            json.dump(idx, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+    return {"ok": True, "note_id": note_id, "title": meta["title"], "count": len(notes)}

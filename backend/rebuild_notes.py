@@ -96,7 +96,9 @@ def frontmatter_series(md: str) -> dict | None:
     for line in rest[: m.start()].splitlines():
         mm = re.match(r"^series_([a-z_]+):[ \t]*(.*)$", line.strip())
         if mm:
-            val = mm.group(2).strip().strip('"')
+            val = mm.group(2).strip()
+            while len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]:
+                val = val[1:-1].strip()
             series[f"series_{mm.group(1)}"] = val  # 键名与 build_md/_front_matter 一致
     return series or None
 

@@ -14,6 +14,13 @@ mod video_player;
 mod workbench;
 
 fn main() -> eframe::Result {
+    // 崩溃取证：panic → 写 D:\VideoLens\panic.log（release 无控制台也能看到栈）
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload().downcast_ref::<&str>().copied().unwrap_or("?");
+        let msg = format!("PANIC: {payload}\n{:?}", info);
+        let _ = std::fs::write(r"D:\VideoLens\panic.log", &msg);
+        eprintln!("{msg}");
+    }));
     // 单实例：重复双击时唤起已运行窗口并退出，避免重复 spawn 后端。
     #[cfg(windows)]
     single_instance::ensure_single_instance();
@@ -35,7 +42,7 @@ fn main() -> eframe::Result {
         })
         .unwrap_or((1366.0, 860.0));
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([inner.0, inner.1])
             .with_min_inner_size([960.0, 640.0])
@@ -44,6 +51,13 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_icon(icon),
         ..Default::default()
+    };
+    // 图形后端：默认 Glow(OpenGL) —— 本机 wgpu 初始化失败（GPU/驱动不稳）导致启动即 panic 101；
+    // 需要时可用环境变量 SHIYU_RENDERER=wgpu 切回 wgpu 后端。
+    options.renderer = if std::env::var("SHIYU_RENDERER").as_deref() == Ok("wgpu") {
+        eframe::Renderer::Wgpu
+    } else {
+        eframe::Renderer::Glow
     };
 
     eframe::run_native(

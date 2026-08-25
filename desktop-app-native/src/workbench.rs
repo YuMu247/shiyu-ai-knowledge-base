@@ -115,6 +115,15 @@ fn apply_light_visuals(ui: &mut egui::Ui) {
 
 // ---------------- 后台事件 ----------------
 
+/// 任务完成 → 请求外层（app）保存进知识库。
+#[derive(Clone)]
+pub struct SaveReq {
+    pub job_id: String,
+    pub title: String,
+    pub source: String,
+    pub platform: String,
+}
+
 enum WbEvent {
     NotesLoaded(Result<Vec<NoteCard>, String>),
     NoteLoaded(Result<NoteDetail, String>),
@@ -126,6 +135,10 @@ enum WbEvent {
     ImageLoaded(String, Result<egui::ColorImage, String>),
     /// ask 结果：(note_id, 回答)。
     AskResult(String, Result<AiAnswer, String>),
+    /// 视频缓存状态：(note_id, cached)。
+    VideoStatus(String, bool),
+    /// 主题综述结果：(note_id, 标题)。
+    OverviewCreated(Result<(String, String), String>),
     /// 成本估算结果：(提交快照, 估算值)。
     CostEstimated(WbCostConfirm, serde_json::Value),
 }
@@ -220,6 +233,13 @@ pub struct State {
     wf_batch_id: Option<String>,
     wf_batch_title: String,
     wf_batch_jobs: Vec<TaskItem>,
+    /// 当前多P系列的分P列表（从系列卡进入时记录；单条=空）。
+    group_cards: Option<Vec<NoteCard>>,
+    /// 已完成待保存的任务（由 app 消费后写入知识库）
+    pending_saves: Vec<SaveReq>,
+    saved_jobs: std::collections::HashSet<String>,
+    /// 视频缓存状态（note_id → 是否已缓存可直接播放）
+    video_cached: HashMap<String, bool>,
     // 本批任务是否已全部结束（用于「自动挂笔记」：完成后刷新文库并让解析栏动作定位新笔记）。
     wf_batch_done: bool,
 
@@ -249,6 +269,11 @@ pub struct State {
     cost_confirm: Option<WbCostConfirm>,
     // 待二次确认删除的笔记 id（弹窗确认后向上层发 WbAction::Delete）。
     confirm_delete_id: Option<String>,
+    /// 主题综述：弹窗/输入/生成状态。
+    ov_popup: bool,
+    ov_topic: String,
+    ov_busy: bool,
+    ov_msg: Option<String>,
     // 布局：中列（详情面板 overlay）与右列（AI 卡 overlay）的分配区域
     mid_rect: egui::Rect,
     right_rect: egui::Rect,
@@ -314,6 +339,10 @@ impl State {
             wf_batch_id: None,
             wf_batch_title: String::new(),
             wf_batch_jobs: Vec::new(),
+            group_cards: None,
+            pending_saves: Vec::new(),
+            saved_jobs: std::collections::HashSet::new(),
+            video_cached: HashMap::new(),
             wf_batch_done: false,
             detail_open: false,
             detail_slide: 0.0,
@@ -334,6 +363,10 @@ impl State {
             action: None,
             cost_confirm: None,
             confirm_delete_id: None,
+            ov_popup: false,
+            ov_topic: String::new(),
+            ov_busy: false,
+            ov_msg: None,
             debug_autoview: std::env::var("SHIYU_AUTOVIEW").as_deref() == Ok("workbench"),
             debug_opened: false,
             debug_asked: false,
@@ -346,6 +379,42 @@ impl State {
         let v = self.open_settings;
         self.open_settings = false;
         v
+    }
+
+    /// 卡片列表长度（调试用）。
+    pub fn notes_len(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// 按 id 取卡片（调试/程序化打开用）。
+    pub fn note_by_id(&self, id: &str) -> Option<NoteCard> {
+        self.notes.iter().find(|n| n.id == id).cloned()
+    }
+
+    /// 卡片列表是否已就绪（调试自动打开用）。
+    pub fn notes_ready(&self) -> bool {
+        self.notes_loaded && !self.notes_loading
+    }
+
+    /// 取走所有待保存的完成任务（app 消费 → 写入知识库）。
+    pub fn take_saves(&mut self) -> Vec<SaveReq> {
+        std::mem::take(&mut self.pending_saves)
+    }
+
+    /// 知识库新增后标记卡片墙过期，下一帧自动刷新。
+    pub fn mark_notes_stale(&mut self) {
+        self.notes_loaded = false;
+        self.notes_error = None;
+    }
+
+    /// 是否处于"需要自动重绘"状态（批量轮询进行中 / 有待保存任务 / 任务提交中等）。
+    /// app 每帧据此 request_repaint_after，避免"后端已完成但 UI 要等鼠标"。
+    pub fn wants_repaint(&self) -> bool {
+        self.batch_polling() || !self.pending_saves.is_empty()
+    }
+
+    fn batch_polling(&self) -> bool {
+        self.wf_batch_id.is_some() && !self.wf_batch_done
     }
 
     /// 是否请求打开 AI 设置弹窗。
@@ -422,11 +491,20 @@ impl State {
         }
 
         // 调试：SHIYU_OPEN_NOTE=1 → 立即打开第一条笔记（截图验证用）。
-        if std::env::var("SHIYU_OPEN_NOTE").as_deref() == Ok("1")
+        let open_id = std::env::var("SHIYU_OPEN_ID").ok();
+        if (std::env::var("SHIYU_OPEN_NOTE").as_deref() == Ok("1") || open_id.is_some())
             && self.notes_loaded && !self.notes.is_empty()
             && self.active.is_none() && self.active_id.is_none()
         {
-            let card = self.notes[0].clone();
+            let card = match &open_id {
+                Some(id) => self
+                    .notes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .cloned()
+                    .unwrap_or_else(|| self.notes[0].clone()),
+                None => self.notes[0].clone(),
+            };
             self.open_note(&card);
             // 调试：SHIYU_TAB=mm → 打开后切到「思维导图」tab（截图验证完整树渲染）。
             if std::env::var("SHIYU_TAB").as_deref() == Ok("mm") {
@@ -443,8 +521,15 @@ impl State {
         }
 
         // 动画 / 加载中持续重绘（若非 busy，以下动画收敛后自会停止调度，空闲帧零重绘）。
-        if self.notes_loading || self.active_loading || self.wf_resolving || self.wf_submitting || self.ai_asking {
-            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        // 批量轮询进行中 / 有待保存任务时也保持低频重绘：否则后端已完成但 UI 要等鼠标。
+        if self.notes_loading
+            || self.active_loading
+            || self.wf_resolving
+            || self.wf_submitting
+            || self.ai_asking
+            || self.wants_repaint()
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(160));
         }
         // 详情卡平滑滑入/淡入（0..1）：开得快、收得慢，让详情/右列（AI卡+视频卡）关闭时有明显的收场动画。
         let d_target = if self.detail_open { 1.0 } else { 0.0 };
@@ -503,9 +588,128 @@ impl State {
         if self.cost_confirm.is_some() {
             self.cost_confirm_dialog(ui.ctx());
         }
+        // 主题综述弹窗
+        if self.ov_popup {
+            self.overview_dialog(ui.ctx());
+        }
     }
 
-    // ---------------- 弹窗：删除二次确认 / 成本确认 ----------------
+    // ---------------- 弹窗：删除二次确认 / 成本确认 / 主题综述 ----------------
+
+    /// 主题综述弹窗：输入主题 → 后台生成 → 完成后入知识库并刷新卡片墙。
+    fn overview_dialog(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut go = false;
+        egui::Window::new("主题综述")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(430.0, 208.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("主题综述")
+                        .font(theme::bold_font(16.0))
+                        .color(theme::text()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("输入一个主题，把知识库里相关的笔记合并成一篇综述。")
+                        .size(12.5)
+                        .color(theme::muted()),
+                );
+                ui.add_space(8.0);
+                let busy = self.ov_busy;
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut self.ov_topic)
+                        .hint_text("例如：营销 / 金融压力 / AI 智能体")
+                        .font(egui::FontId::proportional(15.0))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                if let Some(msg) = self.ov_msg.clone() {
+                    ui.label(RichText::new(msg).size(12.0).color(theme::accent()));
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !busy && !self.ov_topic.trim().is_empty(),
+                                egui::Button::new(
+                                    RichText::new("生成综述")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme::accent())
+                                .corner_radius(10.0),
+                            )
+                            .clicked()
+                        {
+                            go = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close {
+            self.ov_popup = false;
+            self.ov_msg = None;
+        }
+        if go {
+            self.start_overview();
+        }
+    }
+
+    /// 后台生成主题综述（POST /api/overview），完成回调 OverviewCreated。
+    fn start_overview(&mut self) {
+        let topic = self.ov_topic.trim().to_string();
+        if topic.is_empty() || self.ov_busy {
+            return;
+        }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let cfg = Config::load();
+        let mut obj = serde_json::Map::new();
+        obj.insert("topic".into(), topic.into());
+        if !cfg.api_key.is_empty() {
+            obj.insert("api_key".into(), cfg.api_key.clone().into());
+        }
+        if !cfg.base_url.is_empty() {
+            obj.insert("base_url".into(), cfg.base_url.clone().into());
+        }
+        if !cfg.api_model.is_empty() {
+            obj.insert("api_model".into(), cfg.api_model.clone().into());
+        }
+        let payload = serde_json::Value::Object(obj);
+        self.ov_busy = true;
+        self.ov_msg = None;
+        thread::spawn(move || {
+            let r = http
+                .post_json("/api/overview", &payload)
+                .and_then(|b| {
+                    let v: serde_json::Value =
+                        serde_json::from_str(&b).map_err(|e| e.to_string())?;
+                    if v["ok"].as_bool() == Some(true) {
+                        let id = v["note_id"].as_str().unwrap_or("").to_string();
+                        let title = v["title"].as_str().unwrap_or("综述").to_string();
+                        Ok((id, title))
+                    } else {
+                        Err(v["detail"]
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "生成失败".to_string()))
+                    }
+                });
+            let _ = tx.send(WbEvent::OverviewCreated(r));
+        });
+    }
 
     fn delete_confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_delete_id.clone() else {
@@ -666,9 +870,12 @@ impl State {
                 WbEvent::NoteLoaded(r) => {
                     self.active_loading = false;
                     match r {
-                        Ok(d) => {
+        Ok(d) => {
                             self.active_error = None;
                             self.active = Some(d);
+                            // 详情加载后自动查询视频缓存状态（轻量，不触发下载）
+                            let id = self.active.as_ref().map(|x| x.entry.id.clone()).unwrap_or_default();
+                            self.query_video_status(id);
                             // 首次进入该笔记时，AI 助手给一条欢迎语
                             if self.ai_log.is_empty() {
                                 let t = self.active.as_ref().map(|x| x.entry.title.clone()).unwrap_or_default();
@@ -742,6 +949,20 @@ impl State {
                             title: j.title.clone(),
                         })
                         .collect();
+                    // 完成的任务 → 请求保存进知识库（防重复）
+                    for j in &st.jobs {
+                        if j.status == "done" && !self.saved_jobs.contains(&j.job_id) {
+                            self.saved_jobs.insert(j.job_id.clone());
+                            let src = self.wf_url.trim().to_string();
+                            let platform = if src.contains("bilibili") { "bilibili" } else { "other" };
+                            self.pending_saves.push(SaveReq {
+                                job_id: j.job_id.clone(),
+                                title: j.title.clone(),
+                                source: src,
+                                platform: platform.to_string(),
+                            });
+                        }
+                    }
                 }
                 WbEvent::ImageLoaded(key, r) => {
                     match r {
@@ -756,8 +977,7 @@ impl State {
                         }
                     }
                 }
-                WbEvent::AskResult(note_id, r) => {
-                    // 过期响应忽略（用户已切到其它笔记）
+                WbEvent::AskResult(note_id, r) => {                    // 过期响应忽略（用户已切到其它笔记）
                     if self.active_id.as_deref() != Some(note_id.as_str()) {
                         continue;
                     }
@@ -777,6 +997,20 @@ impl State {
                 }
                 WbEvent::CostEstimated(snapshot, est) => {
                     self.cost_confirm = Some(WbCostConfirm { est, ..snapshot });
+                }
+                WbEvent::OverviewCreated(r) => {
+                    self.ov_busy = false;
+                    match r {
+                        Ok((_id, title)) => {
+                            self.ov_popup = false;
+                            self.ov_msg = Some(format!("已生成《{title}》——已放进知识库"));
+                            self.mark_notes_stale();
+                        }
+                        Err(e) => self.ov_msg = Some(format!("生成失败：{e}")),
+                    }
+                }
+                WbEvent::VideoStatus(id, cached) => {
+                    self.video_cached.insert(id, cached);
                 }
             }
         }
@@ -813,7 +1047,8 @@ impl State {
         });
     }
 
-    fn open_note(&mut self, card: &NoteCard) {
+    /// 打开笔记详情（供卡片点击与调试钩子共用）。
+    pub fn open_note(&mut self, card: &NoteCard) {
         self.detail_slide = 0.0; // 每次打开从 0 起播滑入/淡入动画
         self.detail_open = true;
         self.ai_panel_open = true; // 每次打开详情默认展开 AI 助手浮层
@@ -827,6 +1062,7 @@ impl State {
 
     fn close_detail(&mut self) {
         self.detail_open = false;
+        self.group_cards = None;
         // 详情数据保留到滑出动画结束（动画循环在 slide 归 0 后再清空），实现反向退出。
     }
 
@@ -960,7 +1196,7 @@ impl State {
     fn video_panel(&mut self, ui: &mut egui::Ui, det: &NoteDetail, w: f32, h: f32) {
         // 顶部：当前视频
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = 14.0;
             self.video_preview_inline(ui, det);
         });
         ui.add_space(8.0);
@@ -1091,7 +1327,8 @@ impl State {
         let entry = &det.entry;
         // 16:9 预览条缩略图：有可播放源时上报给应用层（视频播放器叠加此处）。
         let has_src = self.video_source(det).is_some();
-        let th_w = (ui.available_width() * 0.55).clamp(120.0, 220.0);
+        // 缩略图收窄（40%、封顶 160），给右侧标题/进度/状态留足宽度，避免视频与文字重叠/拥挤。
+        let th_w = (ui.available_width() * 0.40).clamp(120.0, 160.0);
         let th_h = th_w * 9.0 / 16.0;
         let (th, th_resp) = ui.allocate_exact_size(egui::vec2(th_w, th_h), egui::Sense::click());
         if has_src {
@@ -1164,18 +1401,40 @@ impl State {
                 ui.painter().rect_filled(fill, CornerRadius::same(2), theme::accent());
             }
             ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("已定位 {}", mmss(self.seek_display as u32)))
-                        .color(if self.seek_target > 0.0 { theme::accent() } else { theme::muted() })
-                        .size(11.5)
-                        .strong(),
+            // 缓存状态徽标：已缓存=可直接播放（紫）；未缓存=点击后下载（灰）
+            let cached = self.video_cached.get(&entry.id).copied();
+            if let Some(c) = cached {
+                let (lbl, fg, bg) = if c {
+                    ("已缓存 · 可播放", theme::accent(), theme::accent_soft())
+                } else {
+                    ("未缓存 · 点击下载", theme::muted(), Color32::from_rgb(0xEF, 0xF1, 0xF6))
+                };
+                let g = ui.painter().layout_no_wrap(lbl.to_string(), egui::FontId::proportional(10.5), fg);
+                let pad = egui::vec2(7.0, 2.5);
+                let sz = g.size() + pad * 2.0;
+                let r = egui::Rect::from_min_size(ui.cursor().left_top(), sz);
+                ui.painter().rect_filled(r, CornerRadius::same(255), bg);
+                ui.painter().galley(
+                    egui::pos2(r.left() + pad.x, r.center().y - g.size().y / 2.0),
+                    g,
+                    fg,
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("MEDIA PREVIEW").color(theme::faint()).size(9.0));
-                    ui.label(RichText::new(format!("{} / {}", mmss(self.seek_display as u32), mmss(total as u32))).color(theme::muted()).size(11.5));
-                });
-            });
+                ui.add_space(sz.y + 4.0);
+            }
+            // 单行自动包裹：避免窄列里「已定位 08:17」与右侧「08:17 / 13:28」重叠。
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "已定位 {} / {}",
+                        mmss(self.seek_display as u32),
+                        mmss(total as u32)
+                    ))
+                    .color(if self.seek_target > 0.0 { theme::accent() } else { theme::muted() })
+                    .size(11.5)
+                    .strong(),
+                )
+                .wrap(),
+            );
         });
     }
 
@@ -1504,18 +1763,388 @@ impl State {
         });
     }
 
-    // ---------------- 中间窄列：思维导图 / 全文阅读 ----------------
+    /// 查询视频是否已缓存（GET /api/notes/{id}/video-status；不触发下载）。
+    fn query_video_status(&mut self, id: String) {
+        if id.is_empty() {
+            return;
+        }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let cached = http
+                .get_json(&format!("/api/notes/{id}/video-status"))
+                .and_then(|b| {
+                    let v: serde_json::Value = serde_json::from_str(&b).map_err(|e| e.to_string())?;
+                    Ok(v["cached"].as_bool().unwrap_or(false))
+                })
+                .unwrap_or(false);
+            let _ = tx.send(WbEvent::VideoStatus(id, cached));
+        });
+    }
 
     // ---------------- 详情面板 Tabs：总览 / 思维导图 / 全文 ----------------
 
-    /// Tab 0：总览 —— 现有文档流概要。
+    /// Tab 0：总览 —— E 分层知识卡：①一句话总结 ②核心结论｜章节要点（悬挂圆点+时间戳胶囊）
+    /// ③详细总结（summary_md 结构化）④关键词 ⑤全文兜底。
     fn tab_overview(&mut self, ui: &mut egui::Ui, det: &NoteDetail) {
-        if det.doc.is_empty() {
-            ui.weak("暂无文档流。");
-            return;
+        let w = ui.available_width().max(200.0);
+        let st = &det.structured;
+
+        // ---------- ① 一句话总结 ----------
+        let one = if !st.position.trim().is_empty() {
+            st.position.trim().to_string()
+        } else {
+            st.summary.trim().to_string()
+        };
+        if !one.is_empty() {
+            egui::Frame::new()
+                .fill(theme::accent_soft())
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 11))
+                .show(ui, |ui| {
+                    ui.set_width(w - 28.0);
+                    ui.label(
+                        RichText::new("一句话总结")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::accent()),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(zc(&one)).size(16.0).color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(6.0);
         }
-        for b in &det.doc {
-            self.doc_block(ui, b, det.entry.duration());
+
+        // ---------- ② 核心结论｜章节要点（宽双栏 / 窄纵向） ----------
+        let has_hl = !st.highlights.is_empty();
+        let has_tl = !st.timeline.is_empty();
+        if has_hl || has_tl {
+            let wide = w >= 560.0;
+            let mut render_hl = |ui: &mut egui::Ui, col_w: f32| {
+                ui.set_width(col_w);
+                ui.label(
+                    RichText::new("核心结论")
+                        .font(theme::bold_font(15.0))
+                        .color(theme::text()),
+                );
+                ui.add_space(5.0);
+                for h in st.highlights.iter().take(6) {
+                    draw_bullet_item(ui, &zc(h), None, None);
+                }
+            };
+            let mut render_tl = |ui: &mut egui::Ui, col_w: f32| {
+                ui.set_width(col_w);
+                ui.label(
+                    RichText::new("章节要点")
+                        .font(theme::bold_font(15.0))
+                        .color(theme::text()),
+                );
+                ui.add_space(5.0);
+                for t in st.timeline.iter().take(6) {
+                    let sec = mmss_to_sec(&t.time);
+                    draw_bullet_item(
+                        ui,
+                        &zc(&t.title),
+                        Some((&t.time, sec as f32)),
+                        Some(&mut self.seek_target),
+                    );
+                }
+            };
+            if wide && has_hl && has_tl {
+                let col_w = ((w - 24.0) / 2.0).max(170.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(col_w, 60.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| render_hl(ui, col_w),
+                    );
+                    ui.add_space(12.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(col_w, 60.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| render_tl(ui, col_w),
+                    );
+                });
+            } else {
+                if has_hl {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w, 60.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| render_hl(ui, w),
+                    );
+                    ui.add_space(6.0);
+                }
+                if has_tl {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w, 60.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| render_tl(ui, w),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+        }
+
+        // ---------- ⑦ 详细总结（summary_md 结构化） ----------
+        let md = st.summary_md.trim();
+        if !md.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("详细总结")
+                    .font(theme::bold_font(15.0))
+                    .color(theme::text()),
+            );
+            ui.add_space(5.0);
+            for (kind, text) in parse_summary_md(md) {
+                let text = ci(&text);
+                match kind {
+                    Sm::H => {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(zh(&text))
+                                .font(theme::bold_font(16.5))
+                                .color(theme::text()),
+                        );
+                    }
+                    Sm::Bullet => {
+                        draw_bullet_item(ui, &zh(&text), None, None);
+                    }
+                    Sm::Quote => {
+                        egui::Frame::new()
+                            .fill(theme::accent_soft())
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_width(w - 26.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(zh(&text))
+                                            .italics()
+                                            .size(15.0)
+                                            .color(theme::text()),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    Sm::Para => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(zh(&text)).size(15.0).color(theme::text()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // ---------- ⑦ 精华速览（主题分节 + 要点/引述/时间点） ----------
+        if !st.essence.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("精华速览")
+                    .font(theme::bold_font(15.0))
+                    .color(theme::text()),
+            );
+            ui.add_space(5.0);
+            for sec in st.essence.iter() {
+                if sec.title.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(zh(&sec.title))
+                        .size(12.5)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                for p in sec.points.iter() {
+                    let sec_t = mmss_to_sec(&p.time);
+                    let txt = if !p.quote.is_empty() {
+                        format!("{}——{}", zh(&p.title), zh(&p.quote))
+                    } else {
+                        zh(&p.title)
+                    };
+                    draw_bullet_item(
+                        ui,
+                        &txt,
+                        if p.time.is_empty() { None } else { Some((&p.time, sec_t as f32)) },
+                        Some(&mut self.seek_target),
+                    );
+                }
+            }
+        }
+
+        // ---------- ⑦ 深度问答 ----------
+        if !st.qa.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("深度问答")
+                    .font(theme::bold_font(15.0))
+                    .color(theme::text()),
+            );
+            ui.add_space(5.0);
+            for qa in st.qa.iter().take(8) {
+                if qa.q.is_empty() {
+                    continue;
+                }
+                egui::Frame::new()
+                    .fill(theme::bg())
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 26.0);
+                        ui.label(
+                            RichText::new(format!("Q  {}", zh(&qa.q)))
+                                .size(14.5)
+                                .strong()
+                                .color(theme::text()),
+                        );
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(zh(&qa.a)).size(14.0).color(theme::text()),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+        }
+
+        // ---------- ⑦ 术语解释 ----------
+        if !st.glossary.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("术语解释")
+                    .font(theme::bold_font(15.0))
+                    .color(theme::text()),
+            );
+            ui.add_space(8.0);
+            // 解析 + 三级兜底补术语名（数据源可能漏术语名）
+            let mut items: Vec<(String, String)> = Vec::new();
+            for g in st.glossary.iter().take(10) {
+                let mut term = zh(&g.term).trim().to_string();
+                let mut expl = zh(&g.def).trim().to_string();
+                if expl.is_empty() {
+                    continue;
+                }
+                // 一级：行内冒号 / 破折号拆分
+                if term.is_empty() {
+                    for sep in ["：", ":", "——", " - "] {
+                        if let Some(i) = expl.find(sep) {
+                            let head = expl[..i].trim();
+                            if !head.is_empty()
+                                && head.chars().count() <= 14
+                                && !head.chars().any(|c| "。，；！？".contains(c))
+                            {
+                                term = head.to_string();
+                                expl = expl[i + sep.len()..].trim().to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+                // 二级：关键词包含
+                if term.is_empty() {
+                    for k in &st.keywords {
+                        let kk = zc(k);
+                        if !kk.is_empty() && expl.contains(&kk) {
+                            term = kk;
+                            break;
+                        }
+                    }
+                }
+                // 三级：前 6 字当术语（加…），剩余为解释；句子≤8 字则术语留空
+                if term.is_empty() {
+                    if expl.chars().count() <= 8 {
+                        term.clear();
+                    } else {
+                        let t: String = expl.chars().take(6).collect();
+                        term = format!("{t}…");
+                        expl = expl.chars().skip(6).collect::<String>().trim_start().to_string();
+                    }
+                }
+                items.push((term, expl));
+            }
+            // 渲染：量测最长术语宽 → 术语右对齐黑加粗，解释从固定 x 起灰常规，12px 间隙
+            let expl_font = egui::FontId::proportional(15.0);
+            let term_font = theme::bold_font(15.0);
+            let mut max_term_w = 0.0f32;
+            for (t, _) in &items {
+                if !t.is_empty() {
+                    let tw = ui
+                        .painter()
+                        .layout_no_wrap(format!("{}：", t), term_font.clone(), Color32::BLACK)
+                        .size()
+                        .x;
+                    max_term_w = max_term_w.max(tw);
+                }
+            }
+            let gap = 12.0f32;
+            for (term, expl) in &items {
+                ui.horizontal_top(|ui| {
+                    // 预留术语列宽；术语右对齐、与解释首行 top 对齐
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(max_term_w, 22.0), egui::Sense::hover());
+                    if !term.is_empty() {
+                        let text = format!("{}：", term);
+                        let galley = ui.painter().layout_no_wrap(text, term_font.clone(), Color32::BLACK);
+                        ui.painter().galley(
+                            egui::pos2(rect.right() - galley.size().x, rect.top()),
+                            galley,
+                            Color32::BLACK,
+                        );
+                    }
+                    ui.add_space(gap);
+                    // 解释：从固定 x 起、wrap（续行与首行同 x）
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(expl).font(expl_font.clone()).color(Color32::from_gray(40)),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(8.0);
+            }
+        }
+
+        // ---------- ⑦ 关键词（受众人群已上移标题旁小标签） ----------
+        if !st.keywords.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for k in st.keywords.iter().take(10) {
+                    if k.trim().is_empty() {
+                        continue;
+                    }
+                    ui.label(
+                        RichText::new(zc(k))
+                            .size(12.5)
+                            .color(theme::accent()),
+                    );
+                }
+            });
+        }
+
+        
+// ---------- ⑧ 全文（清洗后正文；要点悬挂 bullet + 章节时间定位） ----------
+        if !det.doc.is_empty() {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("全文")
+                    .font(theme::bold_font(13.5))
+                    .color(theme::text()),
+            );
+            ui.add_space(2.0);
+            for b in &det.doc {
+                self.doc_block(ui, b, det.entry.duration());
+            }
         }
     }
 
@@ -1696,11 +2325,18 @@ impl State {
         // URL + 解析
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 82.0).max(120.0);
+            // 该字段的文本选中高亮用淡蓝底 + 正文色字：既能看清选了哪些字，
+            // 又避免之前那种刺眼的深紫块；同时防止 egui 用 selection.stroke.color
+            // 重染选中文字导致文字变透明看不见。
+            let sel = ui.visuals().selection.clone();
+            ui.visuals_mut().selection.bg_fill = theme::accent_soft_active();
+            ui.visuals_mut().selection.stroke = egui::Stroke::new(0.0, theme::text());
             ui.add(
                 egui::TextEdit::singleline(&mut self.wf_url)
                     .hint_text("粘贴 B站 / 视频链接…")
                     .desired_width(w),
             );
+            ui.visuals_mut().selection = sel;
             if ui
                 .add_sized(
                     egui::vec2(72.0, 36.0),
@@ -1840,10 +2476,10 @@ impl State {
                 paint_cover_icon(ui.painter(), rect, "series", Color32::WHITE, 22.0);
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    let title = clamp_two_lines(&r.title, ui.available_width(), 13.0);
+                    // 长标题自动换行向下扩展（不再固定两行截断），随标题撑高标题卡。
                     ui.add(
                         egui::Label::new(
-                            RichText::new(zh(&title)).size(13.0).strong().color(theme::text()),
+                            RichText::new(zh(&r.title)).size(13.0).strong().color(theme::text()),
                         )
                         .wrap(),
                     );
@@ -1886,6 +2522,24 @@ impl State {
             do_export = ui.button("⬇ 导出 MD").clicked();
             do_publish = ui.button("📤 发布飞书").clicked();
         });
+        // 重置：清空当前解析结果与输入，便于解析完直接继续下一个视频。
+        ui.add_space(6.0);
+        if ui
+            .add_sized(
+                egui::vec2(ui.available_width(), 32.0),
+                egui::Button::new(
+                    RichText::new("↺ 重置 · 继续下一个")
+                        .color(theme::muted())
+                        .size(12.5)
+                        .strong(),
+                )
+                .fill(theme::card_color())
+                .stroke(Stroke::new(1.0, theme::border())),
+            )
+            .clicked()
+        {
+            self.wf_reset();
+        }
         match &note {
             Some(n) => {
                 if do_export {
@@ -1914,8 +2568,8 @@ impl State {
             let pct = (j.progress * 100.0).round() as u32;
             let title = if !self.wf_batch_title.is_empty() {
                 let full = format!("{} · P{}", self.wf_batch_title, j.index);
-                let t: String = full.chars().take(22).collect();
-                if full.chars().count() > 22 { format!("{t}…") } else { t }
+                let t: String = full.chars().take(36).collect();
+                if full.chars().count() > 36 { format!("{t}…") } else { t }
             } else {
                 format!("P{} {}", j.index, j.part)
             };
@@ -1925,11 +2579,13 @@ impl State {
                 "running" => (format!("{pct}%"), theme::accent()),
                 _ => ("排队中".to_string(), theme::muted()),
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(13.0).strong().color(theme::text()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(st).color(color).size(11.0).strong());
-                });
+            // 标题：自动换行向下扩展（超长批次标题不撑宽卡片）。
+            ui.add(
+                egui::Label::new(RichText::new(title).size(13.0).strong().color(theme::text()))
+                    .wrap(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(st).color(color).size(11.0).strong());
             });
             let frac = if j.status == "done" { 1.0 } else { j.progress.clamp(0.0, 1.0) };
             ui.add_space(4.0);
@@ -1946,8 +2602,13 @@ impl State {
                 j.msg.clone()
             };
             if !meta.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(meta).color(theme::muted()).size(10.5));
+                // 出错/路径信息必须栏内换行向下扩展，绝不横向撑宽卡片（超长 Command 会溢出）。
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(RichText::new(meta).color(theme::muted()).size(10.5))
+                            .wrap(),
+                    );
                     if j.status == "running" {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new("进行中").color(theme::accent()).size(10.5));
@@ -2090,6 +2751,9 @@ impl State {
             return;
         }
 
+        // 多P同名笔记 → 合并为「系列卡」（同 BV 一组：一组一卡，点击进分P表格）
+        let items = group_cards(&filtered);
+
         let gap = 20.0;
         let full = ui.available_width().max(120.0);
         // 依据最小可读卡宽定列数并封顶（避免超宽屏排太多、太挤、甚至溢出）。
@@ -2102,16 +2766,23 @@ impl State {
         card_w = card_w.min(max_w);
 
         let mut start = 0usize;
-        while start < filtered.len() {
+        while start < items.len() {
             ui.horizontal_top(|ui| {
                 // 关闭默认 item_spacing，改用下方手动 gap，避免每列多出间距导致整行超出中栏。
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for c in 0..cols {
-                    if let Some(n) = filtered.get(start + c) {
+                    if let Some(item) = items.get(start + c) {
                         ui.vertical(|ui| {
                             ui.set_width(card_w);
                             ui.set_min_width(card_w);
-                            self.note_card(ui, n, card_w);
+                            match item {
+                                CardItem::Single(n) => {
+                                    self.note_card(ui, n, card_w);
+                                }
+                                CardItem::Series { title, count, done, cards } => {
+                                    self.series_card(ui, title, *count, *done, cards.clone(), card_w);
+                                }
+                            }
                         });
                         if c + 1 < cols {
                             ui.add_space(gap);
@@ -2121,6 +2792,102 @@ impl State {
             });
             start += cols;
             ui.add_space(gap);
+        }
+    }
+
+    /// 系列卡（多P合并入口）：封面渐变+「系列」徽标+「已总结 N 讲」状态 + 标题(系列名) + meta「共 N 讲 · 日期」。
+    fn series_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        count: usize,
+        done: usize,
+        cards: Vec<NoteCard>,
+        card_w: f32,
+    ) {
+        let inner_w = (card_w - 28.0).max(150.0);
+        let inner = theme::card().show(ui, |ui| {
+            ui.set_width(inner_w);
+            // 封面：优先首卡封面图（同 BV 复用纹理）；无图 → 渐变+系列图标 + 双徽标
+            let h = 118.0;
+            let (c1, c2) = kind_gradient("series");
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, h), egui::Sense::hover());
+            let mut img_ok = false;
+            if let Some(first) = cards.first() {
+                if let Some(cover) = &first.cover {
+                    let url = self.cover_url(cover);
+                    self.request_image(&first.id, &url);
+                    if let Some(tex) = self.textures.get(&first.id) {
+                        fill_gradient_rect(ui.painter(), rect, c1, c2, 8);
+                        let sz = tex.size_vec2();
+                        let scale = (rect.width() / sz.x).max(rect.height() / sz.y);
+                        let disp = sz * scale;
+                        let img_rect = egui::Rect::from_center_size(rect.center(), disp);
+                        // 必须裁剪到封面矩形，否则缩放后的大图会向下溢出、盖住标题。
+                        ui.painter()
+                            .with_clip_rect(rect)
+                            .image(
+                                tex.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                        img_ok = true;
+                    }
+                }
+            }
+            if !img_ok {
+                fill_gradient_rect(ui.painter(), rect, c1, c2, 8);
+                paint_cover_icon(ui.painter(), rect, "series", theme::accent(), 30.0);
+            }
+            paint_badge(
+                &ui.painter_at(rect),
+                egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
+                "系列",
+                Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                theme::accent(),
+            );
+            let st = format!("已总结 {done} 讲");
+            let f = egui::FontId::proportional(10.5);
+            let g = ui.painter().layout_no_wrap(st.clone(), f, Color32::from_rgb(0x15, 0x80, 0x3D));
+            let pad = egui::vec2(7.0, 2.5);
+            let sz = g.size() + pad * 2.0;
+            let r = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 10.0 - sz.x, rect.top() + 9.0),
+                sz,
+            );
+            ui.painter().rect_filled(r, CornerRadius::same(255), Color32::from_rgb(0xDC, 0xFC, 0xE7));
+            ui.painter().galley(
+                egui::pos2(r.left() + pad.x, r.center().y - g.size().y / 2.0),
+                g,
+                Color32::from_rgb(0x15, 0x80, 0x3D),
+            );
+
+            ui.add_space(8.0);
+            let title_h = 40.0f32;
+            let (trect, _) = ui.allocate_exact_size(egui::vec2(inner_w, title_h), egui::Sense::hover());
+            let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(trect).layout(egui::Layout::top_down(egui::Align::Min)));
+            tu.add(
+                egui::Label::new(
+                    RichText::new(clamp_lines(&zh(title), 13, 2)).size(14.5).strong().color(theme::text()),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("共 {count} 讲")).size(11.5).color(theme::muted()));
+                ui.label(RichText::new("·").size(11.5).color(theme::muted()));
+                ui.label(RichText::new("点击查看分P").size(11.5).color(theme::muted()));
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("P1 – P{count}")).size(11.0).color(theme::accent()));
+        });
+        if inner.response.interact(egui::Sense::click()).clicked() {
+            // 打开系列：进入第一P详情 + 记录分P列表
+            if let Some(first) = cards.first() {
+                self.group_cards = Some(cards.clone());
+                self.open_note(first);
+            }
         }
     }
 
@@ -2135,14 +2902,37 @@ impl State {
         });
         ui.add_space(4.0);
 
-        // 第 2 行：搜索框（居中，上限 640）。动作区已从工具栏移除，标题/搜索同轴对齐。
+        // 第 2 行：搜索框（居中，上限 640）+ 右侧「主题综述」按钮
         let box_w = body_w.min(640.0);
-        ui.vertical_centered(|ui| {
-            ui.add_sized(
-                egui::vec2(box_w.min(ui.available_width()), 38.0),
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("搜索标题 / 来源 / 平台…"),
-            );
+        ui.horizontal(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_sized(
+                    egui::vec2(box_w.min(ui.available_width()), 38.0),
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("搜索标题 / 来源 / 平台…")
+                        .font(egui::FontId::proportional(16.0))
+                        .vertical_align(egui::Align::Center)
+                        .text_color(theme::text()),
+                );
+            });
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("主题综述")
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(theme::accent())
+                    .corner_radius(12.0)
+                    .min_size(egui::vec2(0.0, 34.0)),
+                )
+                .on_hover_text("输入主题，把多篇笔记合并成一篇综述")
+                .clicked()
+            {
+                self.ov_popup = true;
+                self.ov_msg = None;
+            }
         });
         ui.add_space(14.0); // 搜索框 → 筛选标签（卡片整体上移）
 
@@ -2163,7 +2953,7 @@ impl State {
             }
             // 「书 0」置灰（0.45 透明度 + 禁用点击）
             let book_zero = book == 0;
-            if filter_chip_disabled(ui, &format!("书 {book}"), book_zero || self.filter == "book", book_zero).clicked() {
+            if filter_chip_disabled(ui, &format!("书 {book}"), self.filter == "book", book_zero).clicked() {
                 cur = "book".into();
             }
             self.filter = cur;
@@ -2217,15 +3007,15 @@ impl State {
             // 封面（渐变+图标+badge）
             self.card_cover(ui, n, inner_w);
             ui.add_space(8.0);
-            // 标题（最多 2 行）
-            let title = clamp_two_lines(&n.title, inner_w, 14.5);
+            // 标题（统一每行最多 13 字、最多 2 行，超出末尾省略号，保障卡片等高、行宽一致）
+            let title = clamp_lines(&zh(&n.title), 13, 2);
             // 固定 2 行高度，保证卡片等高（1 行也占 2 行的位置）。
             let title_h = 40.0f32;
             let (trect, _) = ui.allocate_exact_size(egui::vec2(inner_w, title_h), egui::Sense::hover());
             let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(trect).layout(egui::Layout::top_down(egui::Align::Min)));
             tu.add(
                 egui::Label::new(
-                    RichText::new(zh(&title)).size(14.5).strong().color(theme::text()),
+                    RichText::new(title).size(14.5).strong().color(theme::text()),
                 )
                 .wrap(),
             );
@@ -2243,9 +3033,9 @@ impl State {
                 .map(|s| s.title.clone())
                 .unwrap_or_else(|| platform_name(&n.platform).to_string());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(zh(&date)).size(11.5).color(theme::muted()));
+                ui.label(RichText::new(ellipsize_chars(&zh(&date), 11)).size(11.5).color(theme::muted()));
                 ui.label(RichText::new("·").size(11.5).color(theme::muted()));
-                ui.label(RichText::new(zh(&series_label)).size(11.5).color(theme::muted()));
+                ui.label(RichText::new(ellipsize_chars(&zh(&series_label), 10)).size(11.5).color(theme::muted()));
             });
             // tags：固定 2 行高（约 44px）；不足 2 行保持占位（卡片底边对齐），超量折叠为「+N」。
             self.note_tags(ui, n, inner_w);
@@ -2295,6 +3085,8 @@ impl State {
             let _ = rect;
             return;
         }
+        // 每枚标签统一最多 6 字，超出省略号，保证标签行长短整齐。
+        let tags: Vec<String> = n.tags.iter().map(|t| ellipsize_chars(t, 6)).collect();
         // 按字体度量把标签装进 max_rows 行；装不下的折叠为「+N」，放入最后一个空槽。
         let tag_w = |ui: &egui::Ui, t: &str| -> f32 {
             let galley = ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(11.0), Color32::WHITE);
@@ -2303,11 +3095,11 @@ impl State {
         let mut rows: Vec<Vec<&String>> = vec![Vec::new()];
         let mut used = 0.0f32;
         let mut overflow = 0usize;
-        for t in &n.tags {
+        for t in &tags {
             let w = tag_w(ui, t);
             if used + w > inner_w {
                 if rows.len() >= max_rows {
-                    overflow = n.tags.len() - rows.iter().map(|r| r.len()).sum::<usize>();
+                    overflow = tags.len() - rows.iter().map(|r| r.len()).sum::<usize>();
                     // 腾出 +N：若最后一行为空则用；否则从最后一行移除最后一个标签给 +N
                     if rows.last().map_or(false, |r| !r.is_empty()) {
                         rows.last_mut().unwrap().pop();
@@ -2408,6 +3200,30 @@ impl State {
                 )
                 .wrap(),
             );
+            // 受众人群：标题旁小标签（来自 structured.audience）
+            let aud = d.structured.audience.clone();
+            if !aud.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for a in aud.iter().take(6) {
+                        if a.trim().is_empty() {
+                            continue;
+                        }
+                        let t = zh(a);
+                        let g = ui.painter().layout_no_wrap(t.clone(), egui::FontId::proportional(10.5), theme::accent());
+                        let pad = egui::vec2(7.0, 2.5);
+                        let sz = g.size() + pad * 2.0;
+                        let r = egui::Rect::from_min_size(ui.cursor().left_top(), sz);
+                        ui.painter().rect_filled(r, CornerRadius::same(255), theme::accent_soft());
+                        ui.painter().galley(
+                            egui::pos2(r.left() + pad.x, r.center().y - g.size().y / 2.0),
+                            g,
+                            theme::accent(),
+                        );
+                        ui.add_space(sz.x + 8.0);
+                    }
+                });
+            }
         }
         ui.separator();
         ui.add_space(6.0);
@@ -2437,9 +3253,34 @@ impl State {
             return;
         };
 
-        // 分P条（仅系列）：压入一个限高滚动区，大量分P不把面板正文顶出视口。
-        // 去重：同 P 存在多条重复笔记（历史重跑）时按 page 只显示一次（取第一条第记录）。
-        if d.entry.kind == "series" {
+        // 分P条：优先本地组（多P合并后的分P表格）；否则回退系列 overview。
+        let group = self.group_cards.clone();
+        if let Some(gc) = group {
+            if gc.len() > 1 {
+                egui::ScrollArea::vertical()
+                    .id_salt("wb_pagepills")
+                    .max_height(96.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(w - 34.0);
+                        for (i, c) in gc.iter().enumerate() {
+                            let current = c.id == d.entry.id;
+                            let pn = p_of(&c.source);
+                            let label = if pn > 0 {
+                                format!("P{pn} {}", clamp_p(&c.title, 14))
+                            } else {
+                                format!("P{} {}", i + 1, clamp_p(&c.title, 14))
+                            };
+                            if chip_button(ui, &label, current).clicked() {
+                                if !current {
+                                    self.load_note(c.id.clone());
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        } else if d.entry.kind == "series" {
             if let Some(ov) = self.series.clone() {
                 let mut seen = std::collections::HashSet::new();
                 let mut unique: Vec<_> = Vec::new();
@@ -2609,13 +3450,13 @@ impl State {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 17.0), egui::Sense::hover());
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 19.0), egui::Sense::hover());
                     ui.painter().rect_filled(bar, CornerRadius::same(2), theme::accent());
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(zh(&b.text))
-                                .font(theme::bold_font(16.5))
+                                .font(theme::bold_font(18.5))
                                 .color(theme::text()),
                         )
                         .wrap(),
@@ -2629,7 +3470,7 @@ impl State {
             }
             "para" => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(RichText::new(zh(&b.text)).size(13.5).color(theme::text())).wrap());
+                    ui.add(egui::Label::new(RichText::new(zh(&b.text)).size(15.5).color(theme::text())).wrap());
                     if let Some(t) = &b.time {
                         if time_pill(ui, t) {
                             self.seek_target = t.sec as f32;
@@ -2638,17 +3479,9 @@ impl State {
                 });
             }
             "bullet" => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(2.0);
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center() + egui::vec2(0.0, 2.0), 3.0, theme::accent());
-                    ui.add(egui::Label::new(RichText::new(zh(&b.text)).size(13.5).color(theme::text())).wrap());
-                    if let Some(t) = &b.time {
-                        if time_pill(ui, t) {
-                            self.seek_target = t.sec as f32;
-                        }
-                    }
-                });
+                // 统一悬挂 bullet（与 E 卡三处同一函数/常量）：长文本换行续行与文字列对齐
+                let tp = b.time.as_ref().map(|t| (t.mmss.as_str(), t.sec as f32));
+                draw_bullet_item(ui, &zc(&b.text), tp, Some(&mut self.seek_target));
             }
             "code" => {
                 egui::Frame::new()
@@ -2672,7 +3505,7 @@ impl State {
             }
             _ => {
                 ui.add(
-                    egui::Label::new(RichText::new(zh(&b.text)).size(13.5).color(theme::text()))
+                    egui::Label::new(RichText::new(zh(&b.text)).size(15.5).color(theme::text()))
                         .wrap(),
                 );
             }
@@ -2698,6 +3531,22 @@ impl State {
                 .and_then(|b| serde_json::from_str::<ResolveResult>(&b).map_err(|e| e.to_string()));
             let _ = tx.send(WbEvent::Resolved(r));
         });
+    }
+
+    /// 重置解析：清空当前 URL / 解析结果 / 已勾选分P / 任务列表，便于解析完直接继续下一个视频。
+    fn wf_reset(&mut self) {
+        self.wf_url.clear();
+        self.wf_resolve = None;
+        self.wf_resolve_error = None;
+        self.wf_resolving = false;
+        self.wf_pages_checked.clear();
+        self.wf_submitting = false;
+        // 连任务列表一起清空，避免残留的进度条/任务卡片。
+        self.wf_batch_jobs.clear();
+        self.wf_batch_error = None;
+        self.wf_batch_id = None;
+        self.wf_batch_title.clear();
+        self.wf_batch_done = false;
     }
 
     /// 左栏「一键提交」：先调 cost-estimate 估算，弹成本确认窗，确认后才真正提交。
@@ -2828,25 +3677,40 @@ fn wf_page_rows(ui: &mut egui::Ui, pages: &[Page], checked: &[bool]) -> Option<(
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let cb = ui.checkbox(&mut c, "");
-                    let name = if p.part.is_empty() {
+                    // 标题自动换行向下扩展，避免长标题把解析栏横向挤出、碰到知识卡。
+                    let head = if p.part.is_empty() {
                         format!("第{}集", p.index)
                     } else {
                         p.part.clone()
                     };
-                    let title: String = name.chars().take(20).collect();
-                    ui.label(
-                        RichText::new(format!("P{} {title}", p.index))
-                            .size(13.0)
-                            .strong()
-                            .color(if c { theme::text() } else { theme::muted() }),
-                    );
-                    let d = if dur > 60 {
-                        format!("{}分", dur / 60)
-                    } else {
-                        format!("{dur}s")
-                    };
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(d).color(theme::muted()).size(11.5));
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("P{}", p.index))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(if c { theme::text() } else { theme::muted() }),
+                            );
+                            let d = if dur > 60 {
+                                format!("{}分", dur / 60)
+                            } else {
+                                format!("{dur}s")
+                            };
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(d).color(theme::muted()).size(11.5));
+                            });
+                        });
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(head)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if c { theme::text() } else { theme::muted() }),
+                            )
+                            .wrap(),
+                        );
                     });
                     if cb.changed() {
                         changed = Some((i, c));
@@ -3007,11 +3871,108 @@ fn counts_by_kind(notes: &[NoteCard]) -> (usize, usize, usize) {
 }
 
 /// 类别 → (渐亮, 渐深) 封面渐变两端色：按 kind 强映射（系列淡紫/视频淡蓝/书淡粉/未知淡灰）。
+// ---------------- 卡片墙：多P系列合并 ----------------
+
+#[derive(Clone)]
+enum CardItem {
+    Single(NoteCard),
+    Series {
+        title: String,
+        count: usize,
+        done: usize,
+        cards: Vec<NoteCard>,
+    },
+}
+
+/// 从 source 提取 BV 号（同 BV = 同系列，多P合并为一组）。
+fn bv_of(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    for i in 0..bytes.len().saturating_sub(11) {
+        if &bytes[i..i + 2] == b"BV" {
+            let tail = &src[i + 2..i + 12];
+            if tail.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Some(src[i..i + 12].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 从 source 提取 p=N（分P页码）；无则 0。
+fn p_of(src: &str) -> u32 {
+    let low = src.to_lowercase();
+    for key in ["p=", "&p=", "?p="] {
+        if let Some(i) = low.find(key) {
+            let rest = &low[i + key.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits.parse().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+/// 系列标题：去掉「· P1 x.x」段。
+fn series_title_of(first: &str) -> String {
+    if let Some(i) = first.find("· P") {
+        return first[..i].trim().to_string();
+    }
+    first.to_string()
+}
+
+/// 同 BV 合并 → CardItem 列表。保持 notes 顺序（后端按 created_at 倒序＝最新在前），
+/// 系列卡放在其第一条（最新一条）所在位置，因此新解析卡始终排到左上角，旧卡顺序递归后移。
+fn group_cards(notes: &[NoteCard]) -> Vec<CardItem> {
+    let mut items: Vec<CardItem> = Vec::new();
+    // bv -> 该组代表卡在 items 中的位置
+    let mut pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // bv -> 组内成员（含第一条）
+    let mut members: std::collections::HashMap<String, Vec<NoteCard>> = std::collections::HashMap::new();
+    for n in notes {
+        match bv_of(&n.source) {
+            Some(bv) => {
+                if !pos.contains_key(&bv) {
+                    pos.insert(bv.clone(), items.len());
+                    items.push(CardItem::Single(n.clone()));
+                }
+                members.entry(bv).or_default().push(n.clone());
+            }
+            None => {
+                items.push(CardItem::Single(n.clone()));
+            }
+        }
+    }
+    // 成员>1 的组升级为系列卡，置于其第一条所在位置（组内按 p 排序）。
+    for (bv, mut cards) in members {
+        if cards.len() > 1 {
+            let idx = pos[&bv];
+            cards.sort_by_key(|c| p_of(&c.source));
+            let title = series_title_of(&cards[0].title);
+            let done = cards.iter().filter(|c| c.status == "ok").count();
+            items[idx] = CardItem::Series {
+                title,
+                count: cards.len(),
+                done,
+                cards,
+            };
+        }
+    }
+    items
+}
+
+/// 标题截断（分P条用）：去重空格 + 取前 N 字。
+fn clamp_p(s: &str, n: usize) -> String {
+    let t: String = s.chars().filter(|c| *c != '\n').collect();
+    t.chars().take(n).collect()
+}
+
 fn kind_gradient(kind: &str) -> (Color32, Color32) {
     match kind {
         "series" => (Color32::from_rgb(0xF5, 0xF3, 0xFF), Color32::from_rgb(0xED, 0xE9, 0xFE)),
         "single" => (Color32::from_rgb(0xEF, 0xF6, 0xFF), Color32::from_rgb(0xDB, 0xEA, 0xFE)),
         "book" => (Color32::from_rgb(0xFD, 0xF2, 0xF8), Color32::from_rgb(0xFC, 0xE7, 0xF3)),
+        "summary" => (Color32::from_rgb(0xEC, 0xFB, 0xFF), Color32::from_rgb(0xDD, 0xF3, 0xFE)),
         _ => (Color32::from_rgb(0xF8, 0xFA, 0xFC), Color32::from_rgb(0xEE, 0xF2, 0xF7)),
     }
 }
@@ -3099,7 +4060,9 @@ fn paint_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str, bg: Color32
 
 /// 类别 → 封面左上角徽标文字。
 fn kind_badge_label(kind: &str, category: &str) -> &'static str {
-    if kind == "book" || category == "orange" && kind != "series" {
+    if kind == "summary" {
+        "综述"
+    } else if kind == "book" || category == "orange" && kind != "series" {
         "书"
     } else if kind == "series" {
         "系列"
@@ -3224,21 +4187,42 @@ fn status_badge_bg(n: &NoteCard) -> Color32 {
     }
 }
 
-/// 标题限制为两行：按宽度估算每行字数，超出截断加省略号。
-fn clamp_two_lines(text: &str, width: f32, size: f32) -> String {
+/// 标题统一按固定每行字符数截断为最多 max_lines 行，末行以 … 结尾，保证卡片内每行字数一致。
+fn clamp_lines(text: &str, line_chars: usize, max_lines: usize) -> String {
     let clean: String = text.chars().filter(|c| *c != '\u{200B}').collect();
-    if clean.is_empty() {
+    let n = clean.chars().count();
+    let total = line_chars.saturating_mul(max_lines);
+    if n <= total {
         return clean;
     }
-    let chars_per_line = ((width / size) as usize).max(3);
-    let max_chars = chars_per_line * 2;
-    let n = clean.chars().count();
-    if n <= max_chars {
+    // 需要截断：取 total-1 个字符（给末尾 … 留位），按 line_chars 分行。
+    let body: String = clean.chars().take(total.saturating_sub(1)).collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in body.chars() {
+        cur.push(ch);
+        if cur.chars().count() >= line_chars {
+            lines.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines.last_mut().unwrap().push('…');
+    lines.join("\n")
+}
+
+/// 单行截断：最多保留 n 个字符，超出末尾加 …（用于卡片元信息/标签等）。
+fn ellipsize_chars(text: &str, n: usize) -> String {
+    let clean: String = text.chars().filter(|c| *c != '\u{200B}').collect();
+    if clean.chars().count() <= n {
         clean
     } else {
-        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+        let t: String = clean.chars().take(n.saturating_sub(1)).collect();
+        format!("{t}…")
     }
 }
 
@@ -3394,13 +4378,10 @@ fn filter_chip_disabled(ui: &mut egui::Ui, text: &str, selected: bool, disabled:
     } else {
         (theme::card_color(), Stroke::new(1.0, theme::border()), theme::muted())
     };
-    let txt = if disabled && !selected {
-        RichText::new(text).color(txt_color.gamma_multiply(0.45)).size(12.5).strong()
-    } else {
-        RichText::new(text).color(txt_color).size(12.5).strong()
-    };
+    // 禁用（数量为 0）时外观与普通未选中一致（白底 + 灰字），仅不可点击，不再做成灰色/半透明。
+    let txt = RichText::new(text).color(txt_color).size(12.5).strong();
     egui::Frame::new()
-        .fill(if disabled && !selected { Color32::from_rgba_unmultiplied(255, 255, 255, 150) } else { fill })
+        .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(12, 5))
@@ -3443,11 +4424,190 @@ fn time_pill(ui: &mut egui::Ui, t: &crate::app::DocTime) -> bool {
 }
 
 /// 秒 → mm:ss。
+// ---------------- 总览 E 卡工具：悬挂圆点列表 / summary_md 解析 / 行内清洗 ----------------
+
+/// 列表项统一规格（三处共用：核心结论 / 详细总结要点 / 全文要点）。
+mod bullet_spec {
+    pub const BULLET_RADIUS: f32 = 3.5;
+    pub const BULLET_LEFT_MARGIN: f32 = 2.0;
+    pub const BULLET_RIGHT_GAP: f32 = 12.0;
+    pub const ITEM_BOTTOM_SPACING: f32 = 6.0;
+    pub const FONT_SIZE: f32 = 15.0;
+    /// 文字起始 x 相对列表项左边缘的缩进（悬挂缩进：续行与首行文字对齐，不顶回圆点）。
+    pub fn text_indent() -> f32 {
+        BULLET_LEFT_MARGIN + BULLET_RADIUS * 2.0 + BULLET_RIGHT_GAP
+    }
+}
+
+/// 绘制带圆点的列表项：LayoutJob 手动测量 + painter.galley 精确绘制。
+/// 圆点垂直居中第一行；长文本换行续行从 text_indent 开始（悬挂对齐）。
+/// time_parts=(mmss, sec)：时间戳彩色小字画行尾，整项可点击 → seek。
+fn draw_bullet_item(
+    ui: &mut egui::Ui,
+    text: &str,
+    time_parts: Option<(&str, f32)>,
+    mut seek: Option<&mut f32>,
+) {
+    use bullet_spec::*;
+    let font_id = egui::FontId::proportional(FONT_SIZE);
+    let row_height = ui.ctx().fonts_mut(|f| f.row_height(&font_id));
+    let available_width = ui.available_width();
+    let text_max_width = (available_width - text_indent()).max(80.0);
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = text_max_width;
+    let base = egui::TextFormat {
+        font_id: font_id.clone(),
+        color: theme::text(),
+        ..Default::default()
+    };
+    job.append(text, 0.0, base.clone());
+    if let Some((mmss, _sec)) = time_parts {
+        job.append("  ", 0.0, base.clone());
+        job.append(
+            mmss,
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color: theme::accent(),
+                ..Default::default()
+            },
+        );
+    }
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    let text_height = galley.rect.height();
+    let item_height = text_height.max(row_height) + ITEM_BOTTOM_SPACING;
+    let (item_rect, resp) =
+        ui.allocate_exact_size(egui::vec2(available_width, item_height), egui::Sense::click());
+
+    let bullet_center = egui::pos2(
+        item_rect.left() + BULLET_LEFT_MARGIN + BULLET_RADIUS,
+        item_rect.top() + row_height / 2.0,
+    );
+    ui.painter().circle_filled(bullet_center, BULLET_RADIUS, theme::accent());
+
+    let text_pos = egui::pos2(item_rect.left() + text_indent(), item_rect.top());
+    ui.painter().galley(text_pos, galley, egui::Color32::PLACEHOLDER);
+
+    if let (Some((_m, sec)), Some(s)) = (time_parts, seek.as_deref_mut()) {
+        if resp.clicked() {
+            *s = sec;
+        }
+    }
+}
+
+/// 行内 markdown 残留清洗（**/#/％/(mm:ss) 粘连等）。
+fn ci(s: &str) -> String {
+    let mut t = s.to_string();
+    for pat in ["**", "__"] {
+        t = t.replace(pat, "");
+    }
+    for pat in ["#### ", "### ", "## ", "###", "##", "#"] {
+        t = t.replace(pat, "");
+    }
+    for pat in ["*", "_", "~", "`", "|"] {
+        t = t.replace(pat, "");
+    }
+    let trimmed = t.trim_start();
+    for pat in ["- ", "* ", "> ", "· "] {
+        if trimmed.starts_with(pat) {
+            t = trimmed[pat.len()..].to_string();
+            break;
+        }
+    }
+    t = t.replace("％", "%");
+    t = norm_ts(&t);
+    let mut out = String::with_capacity(t.len());
+    let mut prev_space = true;
+    for c in t.chars() {
+        if c == '\n' {
+            out.push(' ');
+            prev_space = true;
+            continue;
+        }
+        if c == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+            out.push(c);
+            continue;
+        }
+        prev_space = false;
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+/// 清洗 + 中文截断。
+fn zc(s: &str) -> String {
+    zh(&ci(s))
+}
+
+enum Sm {
+    H,
+    Bullet,
+    Quote,
+    Para,
+}
+
+/// 把 summary_md（## 小节 / - 要点 / > 引用 / 其他段）解析成渲染块。
+fn parse_summary_md(md: &str) -> Vec<(Sm, String)> {
+    let mut out = Vec::new();
+    for raw in md.lines() {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(t) = s.strip_prefix("## ") {
+            out.push((Sm::H, t.to_string()));
+        } else if let Some(t) = s.strip_prefix("- ") {
+            out.push((Sm::Bullet, t.to_string()));
+        } else if let Some(t) = s.strip_prefix("> ") {
+            out.push((Sm::Quote, t.to_string()));
+        } else if s.starts_with("---") {
+            continue;
+        } else {
+            out.push((Sm::Para, s.to_string()));
+        }
+    }
+    out
+}
+
 fn mmss(sec: u32) -> String {
     format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
 /// CJK 断行提示：在中英/数字边界插入零宽空格，避免英文词被拦腰拆行。
+/// 时间戳括号（01:20/（01:20））两侧加空格防粘连换行；无正则依赖。
+fn norm_ts(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if (chars[i] == '(' || chars[i] == '（') && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()
+        {
+            let mut j = i + 1;
+            let mut buf = String::new();
+            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == ':' || chars[j] == '：')
+            {
+                buf.push(chars[j]);
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == ')' || chars[j] == '）')
+                && buf.contains(':') && !out.ends_with(' ')
+            {
+                out.push_str(&format!(" ({buf}) "));
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn zh(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + text.len() / 8 + 8);

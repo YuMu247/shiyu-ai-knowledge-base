@@ -29,6 +29,12 @@ pub struct Palette {
     pub dark: bool,
     /// 是否设置了背景图片（影响中央面板底色是否半透明，让图片透出）。
     pub bg_image: bool,
+    /// 卡片不透明度（0.4~1.0），实现毛玻璃质感。
+    pub card_opacity: f32,
+    pub workflow_opacity: f32,
+    pub detail_opacity: f32,
+    pub ai_opacity: f32,
+    pub video_opacity: f32,
 }
 
 /// 主色预设：名称 + 主色 RGB。
@@ -60,6 +66,11 @@ impl Palette {
             danger: Color32::from_rgb(0xEF, 0x44, 0x44),
             dark: false,
             bg_image: false,
+            card_opacity: 0.9,
+            workflow_opacity: 0.9,
+            detail_opacity: 0.9,
+            ai_opacity: 0.9,
+            video_opacity: 0.9,
         }
     }
 
@@ -80,6 +91,11 @@ impl Palette {
             danger: Color32::from_rgb(0xF8, 0x71, 0x71),
             dark: true,
             bg_image: false,
+            card_opacity: 0.9,
+            workflow_opacity: 0.9,
+            detail_opacity: 0.9,
+            ai_opacity: 0.9,
+            video_opacity: 0.9,
         }
     }
 
@@ -113,6 +129,11 @@ pub fn palette_from_config(cfg: &Config) -> Palette {
         p = p.with_bg(c);
     }
     p.bg_image = cfg.bg_image.is_some() || cfg.bg_video.is_some();
+    p.card_opacity = cfg.card_opacity.clamp(0.4, 1.0);
+    p.workflow_opacity = cfg.workflow_opacity.clamp(0.4, 1.0);
+    p.detail_opacity = cfg.detail_opacity.clamp(0.4, 1.0);
+    p.ai_opacity = cfg.ai_opacity.clamp(0.4, 1.0);
+    p.video_opacity = cfg.video_opacity.clamp(0.4, 1.0);
     p
 }
 
@@ -166,6 +187,24 @@ pub fn bg() -> Color32 {
     }
 }
 pub fn card_color() -> Color32 { cur().card }
+/// 卡片玻璃色：卡片底按 card_opacity 半透明，透出背景图/视频形成毛玻璃。
+pub fn glass() -> Color32 { glass_with(cur().card_opacity) }
+/// 按给定不透明度生成玻璃底色。
+pub fn glass_with(alpha: f32) -> Color32 {
+    let p = cur();
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(p.card.r(), p.card.g(), p.card.b(), a)
+}
+pub fn card_opacity() -> f32 { cur().card_opacity }
+pub fn workflow_opacity() -> f32 { cur().workflow_opacity }
+pub fn detail_opacity() -> f32 { cur().detail_opacity }
+pub fn ai_opacity() -> f32 { cur().ai_opacity }
+pub fn video_opacity() -> f32 { cur().video_opacity }
+/// 顶部标题栏玻璃底色：卡片色半透明，融入背景/主题。
+pub fn title_bar_fill() -> Color32 {
+    let p = cur();
+    Color32::from_rgba_unmultiplied(p.card.r(), p.card.g(), p.card.b(), 205)
+}
 pub fn text() -> Color32 { cur().text }
 pub fn muted() -> Color32 { cur().muted }
 pub fn border() -> Color32 { cur().border }
