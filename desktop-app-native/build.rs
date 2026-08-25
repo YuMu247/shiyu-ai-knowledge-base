@@ -2,6 +2,9 @@
 fn main() {
     #[cfg(windows)]
     {
+        // 换图标后强制 build.rs 重跑（winres 才会重新嵌入新 icon.ico）。
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        println!("cargo:rerun-if-changed=assets/icon_256.png");
         let mut res = winres::WindowsResource::new();
         res.set_icon("assets/icon.ico");
         res.set("FileDescription", "拾语 视频转文字");
