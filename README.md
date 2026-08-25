@@ -106,6 +106,24 @@ cd desktop-app-native && cargo run --release
 `deepseek-v4-flash-vision-exp` 分析关键帧(与文本模型解耦,无需额外配置);
 其他 OpenAI 兼容接口自动探测图片能力,不支持时跳过图注。
 
+## 依赖速览(拿到本项目需要装什么)
+
+**只要「拾语」本体 + 一个 AI 接口 key 就能跑,不需要自建 LLM、不需要思源、不需要向量库。**
+
+| 组件 | 必需? | 说明 |
+|---|---|---|
+| `shiyu.exe`(Rust 壳) | ✅ 必需 | 双击即用,无浏览器依赖 |
+| `backend/`(Python 打包) | ✅ 必需 | 与壳同目录放置,启动时壳会自动拉起 |
+| 转录引擎 | ✅ 内置 | faster-whisper large-v3(约 3GB,首次运行自动下载) |
+| AI 总结 | ✅ 需要 key | 任意 OpenAI 兼容接口(DeepSeek/Kimi/GLM/OpenAI…),在设置页填入 |
+| **Ollama** | ❌ **不需要** | 拾语不依赖本地 LLM;若想本地跑模型,配本地 `base_url` 也可接入 |
+| **思源笔记** | ❌ **不需要** | 仅「知识库同步汇总」插件(kb-rag sync)导入思源时使用,不装不影响主流程 |
+| kb-rag / ChromaDB | ❌ 可选 | 独立项目(`kb-rag/`),做向量知识库检索与网页入库 |
+| 飞书 | ❌ 可选 | 云文档发布 / [shiyu-bot](https://github.com/YuMu247/shiyu-bot) 机器人需要;需自建飞书开放平台应用 |
+| NVIDIA GPU | ⚠️ 推荐 | 转录快 5~10 倍;无显卡用 CPU 也能跑,只是慢 |
+
+> 一句话:下载 `拾语.exe + backend/` 两个文件,填一个 DeepSeek key,即可完成「视频 → 智能笔记」全流程。
+
 ## 打包发布
 
 ```bash

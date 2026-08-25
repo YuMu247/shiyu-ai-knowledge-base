@@ -563,16 +563,26 @@ def _video_path(note_id: str) -> str:
     return os.path.join(_videos_dir(), f"{note_id}.mp4")
 
 
+_URL_SRC_RE = re.compile(r"https?://[^\s<>\"'）】)]+")
+
+
 def _canonical_source(note_dir: str) -> str | None:
-    """提取可下载的源 URL：B 站整理成标准 ?p=N 链接，其余原样。"""
+    """提取可下载的源 URL：B 站整理成标准 ?p=N 链接，其余原样。
+
+    兼容「【标题】https://…」这类分享文本（source 不以 http 开头、带标题前缀，
+    桌面壳/分享复制常见）：不要求整串以 http 开头，而是提取串内首个链接。
+    """
     meta = _read_json(os.path.join(note_dir, "meta.json")) or {}
     md = _read_text(os.path.join(note_dir, "result.md"))
     fm = _frontmatter(md, note_dir)
     cands = []
     for src in [meta.get("source"), fm.get("source"), fm.get("url"),
                 fm.get("video_url"), fm.get("link")]:
-        if src and str(src).strip().startswith("http"):
-            cands.append(str(src).strip())
+        if not src:
+            continue
+        m = _URL_SRC_RE.search(str(src))
+        if m:
+            cands.append(m.group(0).rstrip("),.;:!?]}】"))
     if not cands:
         return None
     src = cands[0]

@@ -959,6 +959,13 @@ impl VideoLensApp {
                     let md = self.note_markdown(&id);
                     self.publish_feishu(&md, &title);
                 }
+                WbAction::RefreshLibrary => {
+                    // 对账磁盘目录（补入 bot/外部写入的新笔记）→ 重新拉取列表。
+                    self.history.reconcile();
+                    self.wb.reload_notes();
+                    self.toast = Some(("已刷新知识库".to_string(),
+                                       Instant::now() + Duration::from_secs(3)));
+                }
             }
         }
     }

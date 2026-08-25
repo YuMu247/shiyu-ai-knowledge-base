@@ -208,21 +208,29 @@ impl HistoryStore {
             }
         }
 
+        let mut store = Self { root, entries, deleted };
+        store.reconcile();
+        store
+    }
+
+    /// 对账：剔除磁盘已丢失条目；补回磁盘有 meta.json 但索引缺失的条目，并回写 index.json。
+    /// 可随时调用（刷新按钮 / 外部新写入后），无需重启应用。
+    pub fn reconcile(&mut self) {
         // 对账 1：目录没了就剔除
-        entries.retain(|e| root.join(&e.id).is_dir());
+        self.entries.retain(|e| self.root.join(&e.id).is_dir());
 
         // 对账 2：磁盘上有 meta.json 但索引缺失 → 补回（带重试）。
-        let mut seen: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let mut seen: HashSet<String> = self.entries.iter().map(|e| e.id.clone()).collect();
         let mut scan_errors = 0usize;
         for attempt in 0..3 {
-            match std::fs::read_dir(&root) {
+            match std::fs::read_dir(&self.root) {
                 Ok(rd) => {
                     for de in rd.flatten() {
                         if !de.path().is_dir() {
                             continue;
                         }
                         let id = de.file_name().to_string_lossy().to_string();
-                        if seen.contains(&id) || deleted.contains(&id) {
+                        if seen.contains(&id) || self.deleted.contains(&id) {
                             continue;
                         }
                         let meta = de.path().join("meta.json");
@@ -230,7 +238,7 @@ impl HistoryStore {
                             Ok(txt) => match serde_json::from_str::<HistoryEntry>(&txt) {
                                 Ok(e) => {
                                     seen.insert(id);
-                                    entries.push(e);
+                                    self.entries.push(e);
                                 }
                                 Err(_) => scan_errors += 1,
                             },
@@ -251,18 +259,15 @@ impl HistoryStore {
         }
 
         // 墓碑兜底：即便 index.json 里还残留已删除 id，也强制剔除。
-        entries.retain(|e| !deleted.contains(&e.id));
+        self.entries.retain(|e| !self.deleted.contains(&e.id));
 
-        sort_desc(&mut entries);
-        let store = Self { root, entries, deleted };
+        sort_desc(&mut self.entries);
 
         // 关键修复：只有“干净扫描”（无任何瞬时读失败）时才回写 index.json，
         // 避免杀软/Defender 瞬时占用导致扫描不全时，把磁盘上完好的索引覆盖成空 []。
         if scan_errors == 0 {
-            store.save_index();
+            self.save_index();
         }
-
-        store
     }
 
     pub fn root_dir(&self) -> &Path {

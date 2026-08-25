@@ -291,6 +291,8 @@ pub enum WbAction {
     Delete(String),
     /// 多选删除：一次删除多个 note_id。
     DeleteMany(Vec<String>),
+    /// 刷新知识库：对账磁盘目录（补入新视频/笔记）后重新拉取列表。
+    RefreshLibrary,
 }
 
 /// 成本确认弹窗快照（复用后端 /api/jobs/cost-estimate + CostConfirm 思路）。
@@ -1419,6 +1421,16 @@ impl State {
                     g,
                     fg,
                 );
+                // 未缓存徽标可点击：触发应用内播放器加载（播放器 JS 随即触发后端下载）。
+                if !c {
+                    let resp = ui.interact(r, ui.id().with("wb_video_dl_badge"), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.open_video_at(det, self.seek_display as u32);
+                    }
+                }
                 ui.add_space(sz.y + 4.0);
             }
             // 单行自动包裹：避免窄列里「已定位 08:17」与右侧「08:17 / 13:28」重叠。
@@ -2896,7 +2908,7 @@ impl State {
     fn mid_header(&mut self, ui: &mut egui::Ui, w: f32) {
         let body_w = w.max(120.0);
 
-        // 第 1 行：标题
+        // 第 1 行：标题（居中）
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("知识库").size(27.0).strong().color(theme::text()));
         });
@@ -2932,6 +2944,14 @@ impl State {
             {
                 self.ov_popup = true;
                 self.ov_msg = None;
+            }
+            // 刷新：紧跟「主题综述」，位于搜索行右侧（新视频/笔记入库后无需重启即可看到）
+            if ui
+                .button(RichText::new("⟳ 刷新").size(12.5).strong())
+                .on_hover_text("扫描文库目录：补入新视频/笔记（也可退出重进）")
+                .clicked()
+            {
+                self.action = Some(WbAction::RefreshLibrary);
             }
         });
         ui.add_space(14.0); // 搜索框 → 筛选标签（卡片整体上移）
